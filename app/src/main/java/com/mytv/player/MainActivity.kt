@@ -37,7 +37,7 @@ class MainActivity : Activity() {
     private lateinit var listView: ListView
     private val videoList = mutableListOf<VideoItem>()
     private val videoExtensions = setOf(
-        "mp4", "mkv", "ts", "m2ts", "avi", "mov", "flv", "webm", "wmv", "mpg", "mpeg"
+        "mp4", "mkv", "ts", "m2ts", "avi", "mov", "flv", "webm", "wmv", "mpg", "mpeg", "rmvb"
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -79,7 +79,7 @@ class MainActivity : Activity() {
         root.addView(topBar)
 
         statusText = TextView(this).apply {
-            text = "正在扫描本地视频..."
+            text = "正在扫描本地与 U 盘视频..."
             textSize = 14f
             setTextColor(Color.parseColor("#AAAAAA"))
             setPadding(0, dp(8), 0, dp(16))
@@ -134,18 +134,18 @@ class MainActivity : Activity() {
         ) {
             loadVideosAsync()
         } else {
-            statusText.text = "未获得存储权限，请在电视【设置 → 应用权限】中允许读取存储，然后点刷新。"
+            statusText.text = "未获得存储权限，请在电视【设置 → 应用 → 权限】中允许读取存储，然后点刷新。"
             Toast.makeText(this, "需要存储权限才能读取本地视频", Toast.LENGTH_LONG).show()
         }
     }
 
     private fun loadVideosAsync() {
-        statusText.text = "正在扫描本地与外接存储视频..."
+        statusText.text = "正在扫描内置存储与外接 U 盘..."
         Thread {
             val found = mutableListOf<VideoItem>()
             val seenPaths = mutableSetOf<String>()
 
-            // 1. 从系统 MediaStore 扫描（兼容 Android 11+ 分区存储）
+            // 1. 从系统 MediaStore 扫描
             val projection = arrayOf(
                 MediaStore.Video.Media._ID,
                 MediaStore.Video.Media.DISPLAY_NAME,
@@ -170,28 +170,60 @@ class MainActivity : Activity() {
                             MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                             id
                         )
-                        if (!path.isNullOrBlank()) seenPaths.add(path)
+                        if (!path.isNullOrBlank()) {
+                            seenPaths.add(canonicalKey(File(path)))
+                        }
                         found.add(VideoItem(name, contentUri.toString(), path ?: "媒体库视频"))
                     }
                 }
             } catch (_: Exception) {
             }
 
-            // 2. 补充扫描内置存储与 U 盘挂载目录（/storage）
-            val roots = mutableListOf<File>()
-            roots.add(Environment.getExternalStorageDirectory())
+            // 2. 收集所有可能的内置存储与小米电视 Android 6 U 盘挂载点
+            val roots = linkedMapOf<String, File>()
+            fun addRoot(dir: File?) {
+                if (dir == null || !dir.exists() || !dir.isDirectory || !dir.canRead()) return
+                roots[canonicalKey(dir)] = dir
+            }
+
+            addRoot(Environment.getExternalStorageDirectory())
+
+            // 通过系统接口反推外置 U 盘 / SD 卡根目录
+            getExternalFilesDirs(null)?.forEach { appDir ->
+                val path = appDir?.absolutePath ?: return@forEach
+                val idx = path.indexOf("/Android/")
+                if (idx > 0) addRoot(File(path.substring(0, idx)))
+            }
+
+            // 常规 /storage 挂载点
             File("/storage").listFiles()?.forEach { dir ->
                 if (dir.isDirectory && dir.name != "self" && dir.name != "emulated") {
-                    roots.add(dir)
+                    addRoot(dir)
                 }
             }
-            roots.forEach { scanDir(it, 0, found, seenPaths) }
+
+            // 小米电视 Android 6 常见 U 盘路径（/mnt/usb/sda1、/mnt/udisk 等）
+            listOf("/mnt/usb", "/mnt/udisk", "/mnt/usbotg", "/mnt/media_rw").forEach { base ->
+                val baseDir = File(base)
+                addRoot(baseDir)
+                baseDir.listFiles()?.forEach { sub ->
+                    if (sub.isDirectory) addRoot(sub)
+                }
+            }
+            File("/mnt").listFiles()?.forEach { dir ->
+                val lower = dir.name.lowercase(Locale.ROOT)
+                if (dir.isDirectory && (lower.startsWith("usb") || lower.startsWith("sd") || lower.startsWith("udisk"))) {
+                    addRoot(dir)
+                }
+            }
+
+            roots.values.forEach { scanDir(it, 0, found, seenPaths) }
 
             runOnUiThread {
                 videoList.clear()
                 videoList.addAll(found)
                 statusText.text = if (videoList.isEmpty()) {
-                    "未找到视频文件。请把视频放到电视存储或 U 盘后，点击右上角【刷新】。"
+                    "未找到视频文件。请把视频放到电视存储或 U 盘根目录后，点击右上角【刷新】。"
                 } else {
                     "共找到 ${videoList.size} 个视频（遥控器上下选择，确定键播放）"
                 }
@@ -211,14 +243,22 @@ class MainActivity : Activity() {
         for (file in files) {
             if (file.name.startsWith(".")) continue
             if (file.isDirectory) {
+                if (file.name.equals("Android", ignoreCase = true)) continue
                 scanDir(file, depth + 1, out, seenPaths)
             } else {
                 val ext = file.extension.lowercase(Locale.ROOT)
-                val absPath = file.absolutePath
-                if (ext in videoExtensions && seenPaths.add(absPath)) {
-                    out.add(VideoItem(file.name, Uri.fromFile(file).toString(), absPath))
+                if (ext in videoExtensions && seenPaths.add(canonicalKey(file))) {
+                    out.add(VideoItem(file.name, Uri.fromFile(file).toString(), file.absolutePath))
                 }
             }
+        }
+    }
+
+    private fun canonicalKey(file: File): String {
+        return try {
+            file.canonicalPath
+        } catch (_: Exception) {
+            file.absolutePath
         }
     }
 
