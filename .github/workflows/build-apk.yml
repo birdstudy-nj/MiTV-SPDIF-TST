@@ -1,85 +1,33 @@
-name: Build Xiaomi TV Player APK
+name: Build Android TV APK
 
 on:
   push:
-    branches: [main, master]
-  workflow_dispatch:
-
-permissions:
-  contents: read
+    branches: [ main, master ]
+  workflow_dispatch: # 允许在网页手动点击触发打包
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
 
     steps:
       - name: 拉取代码
         uses: actions/checkout@v7
 
-      - name: 配置 JDK 17
+      - name: 配置 JDK 环境
         uses: actions/setup-java@v6
         with:
-          distribution: temurin
-          java-version: '17'
+          distribution: 'temurin'
+          java-version: '17' # 如项目使用较新 Gradle/AGP 报错，可改为 '21'
+          cache: 'gradle'
 
-      - name: 配置 Android SDK
-        uses: android-actions/setup-android@v4
+      - name: 赋予执行权限
+        run: chmod +x ./gradlew
 
-      - name: 安装 Android SDK 35
-        run: |
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
-
-      - name: 配置 Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          gradle-version: '8.11.1'
-          cache-provider: basic
-          validate-wrappers: false
-
-      - name: 显示编译环境
-        run: |
-          java -version
-          gradle --version
-          echo "ANDROID_HOME=$ANDROID_HOME"
-
-      - name: 编译 APK（失败自动重试）
-        shell: bash
-        run: |
-          for attempt in 1 2 3; do
-            echo "=================================="
-            echo "Build attempt: $attempt / 3"
-            echo "=================================="
-
-            if gradle --no-daemon \
-              --console=plain \
-              --stacktrace \
-              --max-workers=2 \
-              :app:assembleDebug; then
-
-              echo "APK build successful!"
-              exit 0
-            fi
-
-            if [ "$attempt" -lt 3 ]; then
-              echo "Build failed. Waiting 90 seconds..."
-              sleep 90
-            fi
-          done
-
-          echo "APK build failed after 3 attempts."
-          exit 1
-
-      - name: 检查 APK 文件
-        run: |
-          ls -lh app/build/outputs/apk/debug/
-          test -f app/build/outputs/apk/debug/app-debug.apk
+      - name: 编译 APK
+        run: ./gradlew assembleDebug
 
       - name: 上传 APK 供下载
         uses: actions/upload-artifact@v7
         with:
-          name: MiTV-SPDIF-Test-debug
           path: app/build/outputs/apk/debug/app-debug.apk
-          archive: false
-          if-no-files-found: error
-          retention-days: 30
+          archive: false # 直接输出 .apk 文件，下载后无需解压
