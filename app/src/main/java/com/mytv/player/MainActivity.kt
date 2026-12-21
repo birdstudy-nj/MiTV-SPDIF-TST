@@ -1,0 +1,263 @@
+package com.mytv.player
+
+import android.Manifest
+import android.app.Activity
+import android.content.ContentUris
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.StateListDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import java.util.Locale
+
+data class VideoItem(
+    val title: String,
+    val uriString: String,
+    val subInfo: String
+)
+
+class MainActivity : Activity() {
+
+    private lateinit var statusText: TextView
+    private lateinit var listView: ListView
+    private val videoList = mutableListOf<VideoItem>()
+    private val videoExtensions = setOf(
+        "mp4", "mkv", "ts", "m2ts", "avi", "mov", "flv", "webm", "wmv", "mpg", "mpeg"
+    )
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setupUi()
+        checkPermissionAndLoad()
+    }
+
+    private fun setupUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#121212"))
+            setPadding(dp(36), dp(24), dp(36), dp(24))
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val titleView = TextView(this).apply {
+            text = "本地视频列表"
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val refreshBtn = Button(this).apply {
+            text = "刷新视频 / U盘"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            background = createFocusDrawable(Color.parseColor("#2E2E2E"), Color.parseColor("#1E88E5"))
+            setPadding(dp(20), dp(10), dp(20), dp(10))
+            setOnClickListener { checkPermissionAndLoad() }
+        }
+
+        topBar.addView(titleView)
+        topBar.addView(refreshBtn)
+        root.addView(topBar)
+
+        statusText = TextView(this).apply {
+            text = "正在扫描本地视频..."
+            textSize = 14f
+            setTextColor(Color.parseColor("#AAAAAA"))
+            setPadding(0, dp(8), 0, dp(16))
+        }
+        root.addView(statusText)
+
+        listView = ListView(this).apply {
+            divider = ColorDrawable(Color.parseColor("#2A2A2A"))
+            dividerHeight = 1
+            selector = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#1E88E5"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            setOnItemClickListener { _, _, position, _ ->
+                val item = videoList.getOrNull(position) ?: return@setOnItemClickListener
+                val intent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
+                    putExtra("video_uri", item.uriString)
+                    putExtra("video_title", item.title)
+                }
+                startActivity(intent)
+            }
+        }
+        root.addView(listView)
+        setContentView(root)
+    }
+
+    private fun checkPermissionAndLoad() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val permission = if (Build.VERSION.SDK_INT >= 33) {
+                Manifest.permission.READ_MEDIA_VIDEO
+            } else {
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            }
+            if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(permission), 1001)
+                return
+            }
+        }
+        loadVideosAsync()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1001 && grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            loadVideosAsync()
+        } else {
+            statusText.text = "未获得存储权限，请在电视【设置 → 应用权限】中允许读取存储，然后点刷新。"
+            Toast.makeText(this, "需要存储权限才能读取本地视频", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun loadVideosAsync() {
+        statusText.text = "正在扫描本地与外接存储视频..."
+        Thread {
+            val found = mutableListOf<VideoItem>()
+            val seenPaths = mutableSetOf<String>()
+
+            // 1. 从系统 MediaStore 扫描（兼容 Android 11+ 分区存储）
+            val projection = arrayOf(
+                MediaStore.Video.Media._ID,
+                MediaStore.Video.Media.DISPLAY_NAME,
+                MediaStore.Video.Media.DATA
+            )
+            try {
+                contentResolver.query(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    null,
+                    null,
+                    "${MediaStore.Video.Media.DATE_MODIFIED} DESC"
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                    val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+                    val dataIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(idIdx)
+                        val name = cursor.getString(nameIdx) ?: "未命名视频"
+                        val path = if (dataIdx >= 0) cursor.getString(dataIdx) else null
+                        val contentUri = ContentUris.withAppendedId(
+                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                            id
+                        )
+                        if (!path.isNullOrBlank()) seenPaths.add(path)
+                        found.add(VideoItem(name, contentUri.toString(), path ?: "媒体库视频"))
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
+            // 2. 补充扫描内置存储与 U 盘挂载目录（/storage）
+            val roots = mutableListOf<File>()
+            roots.add(Environment.getExternalStorageDirectory())
+            File("/storage").listFiles()?.forEach { dir ->
+                if (dir.isDirectory && dir.name != "self" && dir.name != "emulated") {
+                    roots.add(dir)
+                }
+            }
+            roots.forEach { scanDir(it, 0, found, seenPaths) }
+
+            runOnUiThread {
+                videoList.clear()
+                videoList.addAll(found)
+                statusText.text = if (videoList.isEmpty()) {
+                    "未找到视频文件。请把视频放到电视存储或 U 盘后，点击右上角【刷新】。"
+                } else {
+                    "共找到 ${videoList.size} 个视频（遥控器上下选择，确定键播放）"
+                }
+                bindAdapter()
+            }
+        }.start()
+    }
+
+    private fun scanDir(
+        dir: File,
+        depth: Int,
+        out: MutableList<VideoItem>,
+        seenPaths: MutableSet<String>
+    ) {
+        if (depth > 4 || !dir.exists() || !dir.isDirectory || !dir.canRead()) return
+        val files = dir.listFiles() ?: return
+        for (file in files) {
+            if (file.name.startsWith(".")) continue
+            if (file.isDirectory) {
+                scanDir(file, depth + 1, out, seenPaths)
+            } else {
+                val ext = file.extension.lowercase(Locale.ROOT)
+                val absPath = file.absolutePath
+                if (ext in videoExtensions && seenPaths.add(absPath)) {
+                    out.add(VideoItem(file.name, Uri.fromFile(file).toString(), absPath))
+                }
+            }
+        }
+    }
+
+    private fun bindAdapter() {
+        listView.adapter = object : ArrayAdapter<VideoItem>(this, 0, videoList) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val container = (convertView as? LinearLayout) ?: LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(18), dp(14), dp(18), dp(14))
+                    addView(TextView(context).apply {
+                        id = android.R.id.text1
+                        textSize = 20f
+                        setTextColor(Color.WHITE)
+                    })
+                    addView(TextView(context).apply {
+                        id = android.R.id.text2
+                        textSize = 13f
+                        setTextColor(Color.parseColor("#BDBDBD"))
+                    })
+                }
+                val item = getItem(position)!!
+                container.findViewById<TextView>(android.R.id.text1).text = item.title
+                container.findViewById<TextView>(android.R.id.text2).text = item.subInfo
+                return container
+            }
+        }
+        if (videoList.isNotEmpty()) {
+            listView.requestFocus()
+        }
+    }
+
+    private fun createFocusDrawable(normalColor: Int, focusedColor: Int): StateListDrawable {
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), ColorDrawable(focusedColor))
+            addState(intArrayOf(android.R.attr.state_selected), ColorDrawable(focusedColor))
+            addState(intArrayOf(android.R.attr.state_pressed), ColorDrawable(focusedColor))
+            addState(intArrayOf(), ColorDrawable(normalColor))
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+}
