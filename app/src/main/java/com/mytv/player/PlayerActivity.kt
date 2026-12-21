@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.StateListDrawable
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -24,6 +25,8 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
+import java.io.FileInputStream
 import java.util.Locale
 
 class PlayerActivity : Activity(), SurfaceHolder.Callback {
@@ -84,7 +87,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             setBackgroundColor(Color.BLACK)
         }
 
-        // 视频渲染画布
         surfaceView = SurfaceView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -95,7 +97,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         rootLayout.addView(surfaceView)
 
-        // 底部自绘控制栏（HUD）
         hudLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#CC000000"))
@@ -122,7 +123,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         hudLayout.addView(hintText)
 
-        // 进度条行
         val seekRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -159,7 +159,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         seekRow.addView(totalTimeText)
         hudLayout.addView(seekRow)
 
-        // 按钮行（兼顾空鼠点击与状态展示）
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -184,7 +183,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             text = label
             textSize = 16f
             setTextColor(Color.WHITE)
-            isFocusable = false // 由全局遥控器按键统一接管，避免方向键焦点冲突
+            isFocusable = false
             background = StateListDrawable().apply {
                 addState(intArrayOf(android.R.attr.state_pressed), ColorDrawable(Color.parseColor("#1E88E5")))
                 addState(intArrayOf(), ColorDrawable(Color.parseColor("#333333")))
@@ -216,15 +215,30 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val mp = MediaPlayer()
         mediaPlayer = mp
         try {
-            // 配置电影媒体音频属性，不干预/不重采样，交给小米电视系统管线直通输出
-            mp.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                    .build()
-            )
+            // Android 6/7 老款小米电视芯片优先使用传统 STREAM_MUSIC，避免源码直通不触发
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                mp.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
+            }
+
             mp.setDisplay(holder)
-            mp.setDataSource(this, uri)
+
+            // 本地与 U 盘文件改用 FileDescriptor 传入，绕开 Android 6 mediaserver 权限限制
+            if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                val file = File(uri.path!!)
+                FileInputStream(file).use { fis ->
+                    mp.setDataSource(fis.fd)
+                }
+            } else {
+                mp.setDataSource(this, uri)
+            }
 
             mp.setOnVideoSizeChangedListener { _, width, height ->
                 adjustAspectRatio(width, height)
@@ -282,7 +296,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         surfaceView.layoutParams = FrameLayout.LayoutParams(targetW, targetH, Gravity.CENTER)
     }
 
-    // 统一响应小米电视遥控器按键
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         return when (keyCode) {
             KeyEvent.KEYCODE_DPAD_CENTER,
