@@ -1,13 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 兼容 Android 9-12 及 Android 13+ 读取本地/U盘视频 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <!-- Android 6-12 读取本地/U盘；Android 6-10 写入外接 U 盘第3档缓存 -->
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
 
-    <!-- 声明支持非触屏设备与 TV 桌面 -->
     <uses-feature
         android:name="android.hardware.touchscreen"
         android:required="false" />
@@ -19,9 +25,11 @@
         android:allowBackup="false"
         android:banner="@android:drawable/ic_media_play"
         android:icon="@android:drawable/ic_media_play"
-        android:label="TV本地播放器"
+        android:label="外壳播放器"
+        android:largeHeap="true"
         android:requestLegacyExternalStorage="true"
-        android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+        android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"
@@ -33,6 +41,12 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".BrowserActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:screenOrientation="landscape" />
 
         <activity
             android:name=".PlayerActivity"
