@@ -2,12 +2,9 @@ package com.mytv.player
 
 import android.app.Activity
 import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
-import android.graphics.drawable.StateListDrawable
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -31,8 +28,15 @@ import java.util.Locale
 
 class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
+    private lateinit var shortcut: ShortcutItem
+    private lateinit var filePath: String
+    private lateinit var fileName: String
+    private var fileSize: Long = 0L
+
     private lateinit var rootLayout: FrameLayout
     private lateinit var surfaceView: SurfaceView
+    private lateinit var topTelemetryBar: TextView
+    private lateinit var alertBanner: TextView
     private lateinit var hudLayout: LinearLayout
     private lateinit var titleText: TextView
     private lateinit var hintText: TextView
@@ -42,27 +46,40 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var playPauseBtn: Button
 
     private var mediaPlayer: MediaPlayer? = null
-    private var videoUri: Uri? = null
     private var isPrepared = false
-    private val seekStepMs = 10_000 // 每次快进/快退 10 秒
+    private var videoWidth = 0
+    private var videoHeight = 0
+    private val seekStepMs = 10_000
 
     private val handler = Handler(Looper.getMainLooper())
+
     private val hideHudRunnable = Runnable {
         if (mediaPlayer?.isPlaying == true) {
             hudLayout.visibility = View.GONE
         }
     }
-    private val progressRunnable = object : Runnable {
+
+    private val hideAlertRunnable = Runnable {
+        alertBanner.visibility = View.GONE
+    }
+
+    private val tickRunnable = object : Runnable {
         override fun run() {
             val mp = mediaPlayer
             if (isPrepared && mp != null) {
                 val pos = mp.currentPosition
+                val dur = mp.duration.coerceAtLeast(1)
                 seekBar.progress = pos
                 currentTimeText.text = formatTime(pos)
-                if (mp.isPlaying) {
-                    handler.postDelayed(this, 500)
+
+                val stats = AdaptiveCacheProxy.currentStats()
+                if (stats != null && stats.totalLength > 0) {
+                    val bufMs = ((stats.bufferedPosition.toDouble() / stats.totalLength) * dur).toInt()
+                    seekBar.secondaryProgress = bufMs.coerceIn(pos, dur)
                 }
             }
+            updateTelemetryText()
+            handler.postDelayed(this, 600)
         }
     }
 
@@ -70,19 +87,23 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val uriStr = intent.getStringExtra("video_uri")
-        val title = intent.getStringExtra("video_title") ?: "视频播放"
-        if (uriStr.isNullOrBlank()) {
+        val shortcutId = intent.getStringExtra("shortcut_id")
+        val found = if (shortcutId != null) AppStore.findShortcut(this, shortcutId) else null
+        filePath = intent.getStringExtra("file_path") ?: ""
+        fileName = intent.getStringExtra("file_name") ?: "视频播放"
+        fileSize = intent.getLongExtra("file_size", 0L)
+
+        if (found == null || filePath.isBlank()) {
             finish()
             return
         }
-        videoUri = Uri.parse(uriStr)
+        shortcut = found
 
-        setupUi(title)
+        setupUi()
         surfaceView.holder.addCallback(this)
     }
 
-    private fun setupUi(title: String) {
+    private fun setupUi() {
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
@@ -97,10 +118,44 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         rootLayout.addView(surfaceView)
 
+        // 顶部极简状态条（按上键开关，查看分辨率、网速与缓存档位）
+        topTelemetryBar = TextView(this).apply {
+            text = "正在准备播放..."
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#B3000000"))
+            setPadding(UiKit.dp(this@PlayerActivity, 20), UiKit.dp(this@PlayerActivity, 10), UiKit.dp(this@PlayerActivity, 20), UiKit.dp(this@PlayerActivity, 10))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+            visibility = if (shortcut.type == SourceType.SMB) View.VISIBLE else View.GONE
+        }
+        rootLayout.addView(topTelemetryBar)
+
+        // 自适应缓存升档轻量横幅
+        alertBanner = TextView(this).apply {
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            background = UiKit.roundedBg(this@PlayerActivity, Color.parseColor("#DD1E3A5F"), 6, UiKit.ACCENT_BLUE, 1)
+            setPadding(UiKit.dp(this@PlayerActivity, 18), UiKit.dp(this@PlayerActivity, 10), UiKit.dp(this@PlayerActivity, 18), UiKit.dp(this@PlayerActivity, 10))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = UiKit.dp(this@PlayerActivity, 46)
+            }
+            visibility = View.GONE
+        }
+        rootLayout.addView(alertBanner)
+
+        // 底部自绘控制栏
         hudLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#CC000000"))
-            setPadding(dp(36), dp(20), dp(36), dp(24))
+            setBackgroundColor(Color.parseColor("#CC0F1115"))
+            setPadding(UiKit.dp(this@PlayerActivity, 32), UiKit.dp(this@PlayerActivity, 18), UiKit.dp(this@PlayerActivity, 32), UiKit.dp(this@PlayerActivity, 22))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -109,17 +164,18 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
 
         titleText = TextView(this).apply {
-            text = title
-            textSize = 20f
-            setTextColor(Color.WHITE)
+            text = fileName
+            textSize = 19f
+            setTextColor(UiKit.TEXT_PRIMARY)
+            maxLines = 1
         }
         hudLayout.addView(titleText)
 
         hintText = TextView(this).apply {
-            text = "系统原生引擎（音频直通需在电视声音设置开启“源码/透传”） | 确定:暂停  左右:快退/快进10秒  返回:退出"
-            textSize = 13f
-            setTextColor(Color.parseColor("#CCCCCC"))
-            setPadding(0, dp(4), 0, dp(12))
+            text = "确定:暂停  左右:快退/快进10秒  上键:状态条  下键:进度条  返回:退出"
+            textSize = 12f
+            setTextColor(UiKit.TEXT_SECONDARY)
+            setPadding(0, UiKit.dp(this@PlayerActivity, 4), 0, UiKit.dp(this@PlayerActivity, 10))
         }
         hudLayout.addView(hintText)
 
@@ -130,14 +186,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         currentTimeText = TextView(this).apply {
             text = "00:00"
-            textSize = 15f
-            setTextColor(Color.WHITE)
+            textSize = 14f
+            setTextColor(UiKit.TEXT_PRIMARY)
         }
 
         seekBar = SeekBar(this).apply {
             isFocusable = false
+            progressDrawable = UiKit.createThreeColorSeekDrawable(this@PlayerActivity)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                setMargins(dp(14), 0, dp(14), 0)
+                setMargins(UiKit.dp(this@PlayerActivity, 14), 0, UiKit.dp(this@PlayerActivity, 14), 0)
             }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -150,8 +207,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         totalTimeText = TextView(this).apply {
             text = "00:00"
-            textSize = 15f
-            setTextColor(Color.WHITE)
+            textSize = 14f
+            setTextColor(UiKit.TEXT_PRIMARY)
         }
 
         seekRow.addView(currentTimeText)
@@ -162,12 +219,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(0, dp(14), 0, 0)
+            setPadding(0, UiKit.dp(this@PlayerActivity, 12), 0, 0)
         }
 
-        val rewindBtn = createHudButton("<< 快退 10秒") { seekBy(-seekStepMs) }
-        playPauseBtn = createHudButton("暂停") { togglePlayPause() }
-        val forwardBtn = createHudButton("快进 10秒 >>") { seekBy(seekStepMs) }
+        val rewindBtn = createHudBtn("<< 快退 10秒") { seekBy(-seekStepMs) }
+        playPauseBtn = createHudBtn("暂停") { togglePlayPause() }
+        val forwardBtn = createHudBtn("快进 10秒 >>") { seekBy(seekStepMs) }
 
         btnRow.addView(rewindBtn)
         btnRow.addView(playPauseBtn)
@@ -178,44 +235,77 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         setContentView(rootLayout)
     }
 
-    private fun createHudButton(label: String, onClick: () -> Unit): Button {
+    private fun createHudBtn(label: String, onClick: () -> Unit): Button {
         return Button(this).apply {
             text = label
-            textSize = 16f
-            setTextColor(Color.WHITE)
+            textSize = 15f
+            isAllCaps = false
+            setTextColor(UiKit.TEXT_PRIMARY)
             isFocusable = false
-            background = StateListDrawable().apply {
-                addState(intArrayOf(android.R.attr.state_pressed), ColorDrawable(Color.parseColor("#1E88E5")))
-                addState(intArrayOf(), ColorDrawable(Color.parseColor("#333333")))
-            }
-            setPadding(dp(22), dp(10), dp(22), dp(10))
+            background = UiKit.roundedBg(this@PlayerActivity, UiKit.BG_CARD, 6, UiKit.BORDER_NORMAL, 1)
+            setPadding(UiKit.dp(this@PlayerActivity, 20), UiKit.dp(this@PlayerActivity, 8), UiKit.dp(this@PlayerActivity, 20), UiKit.dp(this@PlayerActivity, 8))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                setMargins(dp(12), 0, dp(12), 0)
+                setMargins(UiKit.dp(this@PlayerActivity, 10), 0, UiKit.dp(this@PlayerActivity, 10), 0)
             }
             setOnClickListener { onClick() }
         }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        initPlayer(holder)
+        startPlayback(holder)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        releasePlayer()
+        releaseAll()
     }
 
-    private fun initPlayer(holder: SurfaceHolder) {
-        releasePlayer()
-        val uri = videoUri ?: return
+    private fun startPlayback(holder: SurfaceHolder) {
+        releaseAll()
+        if (shortcut.type == SourceType.LOCAL) {
+            prepareMediaPlayer(holder, localFile = File(filePath), httpUrl = null)
+            return
+        }
+
+        // SMB 模式：后台获取精确长度并启动本地 HTTP 代理（含三档自适应缓存）
+        hintText.text = "正在连接 SMB 并启动本地缓冲代理..."
+        Thread {
+            try {
+                val smbSource = SmbMediaSource(shortcut)
+                val exactLen = if (fileSize > 0) fileSize else smbSource.getFileLength(filePath)
+                if (exactLen <= 0) throw IllegalStateException("无法获取 SMB 文件大小")
+                val proxyUrl = AdaptiveCacheProxy.startSession(
+                    context = this,
+                    source = smbSource,
+                    filePath = filePath,
+                    fileName = fileName,
+                    fileLength = exactLen
+                ) { alertMsg ->
+                    runOnUiThread { showAlertBanner(alertMsg) }
+                }
+                runOnUiThread {
+                    if (!isFinishing) {
+                        prepareMediaPlayer(holder, localFile = null, httpUrl = proxyUrl)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "打开 SMB 视频失败：${e.message}", Toast.LENGTH_LONG).show()
+                    finish()
+                }
+            }
+        }.start()
+    }
+
+    private fun prepareMediaPlayer(holder: SurfaceHolder, localFile: File?, httpUrl: String?) {
         val mp = MediaPlayer()
         mediaPlayer = mp
         try {
-            // Android 6/7 老款小米电视芯片优先使用传统 STREAM_MUSIC，避免源码直通不触发
+            // Android 6/7 走传统 STREAM_MUSIC 确保光纤/HDMI 源码直通生效
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 mp.setAudioAttributes(
                     AudioAttributes.Builder()
@@ -230,29 +320,37 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
             mp.setDisplay(holder)
 
-            // 本地与 U 盘文件改用 FileDescriptor 传入，绕开 Android 6 mediaserver 权限限制
-            if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-                val file = File(uri.path!!)
-                FileInputStream(file).use { fis ->
-                    mp.setDataSource(fis.fd)
-                }
-            } else {
-                mp.setDataSource(this, uri)
+            if (localFile != null) {
+                FileInputStream(localFile).use { fis -> mp.setDataSource(fis.fd) }
+            } else if (httpUrl != null) {
+                mp.setDataSource(httpUrl)
             }
 
-            mp.setOnVideoSizeChangedListener { _, width, height ->
-                adjustAspectRatio(width, height)
+            mp.setOnVideoSizeChangedListener { _, w, h ->
+                videoWidth = w
+                videoHeight = h
+                adjustAspectRatio(w, h)
+            }
+
+            mp.setOnInfoListener { _, what, _ ->
+                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START && shortcut.type == SourceType.SMB) {
+                    AdaptiveCacheProxy.reportPlayerBufferingStall()
+                }
+                false
             }
 
             mp.setOnPreparedListener { player ->
                 isPrepared = true
-                adjustAspectRatio(player.videoWidth, player.videoHeight)
-                val duration = player.duration.coerceAtLeast(0)
-                seekBar.max = duration
-                totalTimeText.text = formatTime(duration)
+                videoWidth = player.videoWidth
+                videoHeight = player.videoHeight
+                adjustAspectRatio(videoWidth, videoHeight)
+                val dur = player.duration.coerceAtLeast(0)
+                seekBar.max = dur
+                totalTimeText.text = formatTime(dur)
+                hintText.text = "确定:暂停  左右:快退/快进10秒  上键:状态条  下键:进度条  返回:退出"
                 player.start()
                 playPauseBtn.text = "暂停"
-                handler.post(progressRunnable)
+                handler.post(tickRunnable)
                 showHudTemporarily()
             }
 
@@ -264,7 +362,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             mp.setOnErrorListener { _, what, extra ->
                 Toast.makeText(
                     this,
-                    "系统原生引擎无法播放该格式 (错误码: $what/$extra)",
+                    "电视原生内核无法播放该视频格式 (错误码: $what/$extra)",
                     Toast.LENGTH_LONG
                 ).show()
                 true
@@ -272,9 +370,38 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
             mp.prepareAsync()
         } catch (e: Exception) {
-            Toast.makeText(this, "打开视频失败: ${e.message}", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "播放器初始化失败：${e.message}", Toast.LENGTH_LONG).show()
             finish()
         }
+    }
+
+    private fun updateTelemetryText() {
+        if (topTelemetryBar.visibility != View.VISIBLE) return
+        val resPart = if (videoWidth > 0 && videoHeight > 0) "${videoWidth}×${videoHeight}" else "探测中"
+        if (shortcut.type == SourceType.LOCAL) {
+            topTelemetryBar.text = "本地直读 | 分辨率: $resPart | 系统原生内核 (音频直通)"
+            return
+        }
+        val stats = AdaptiveCacheProxy.currentStats()
+        if (stats == null) {
+            topTelemetryBar.text = "SMB 代理连接中..."
+        } else {
+            val bufMb = stats.bufferedBytes / (1024.0 * 1024.0)
+            val maxMb = stats.maxBytes / (1024.0 * 1024.0)
+            val speedStr = MediaFormats.formatSpeed(stats.speedBytesPerSec)
+            topTelemetryBar.text = String.format(
+                Locale.US,
+                "SMB 代理 | %s | 网速: %s | 缓存: %.1f / %.0f MB (%s)",
+                resPart, speedStr, bufMb, maxMb, stats.tierLabel
+            )
+        }
+    }
+
+    private fun showAlertBanner(msg: String) {
+        alertBanner.text = msg
+        alertBanner.visibility = View.VISIBLE
+        handler.removeCallbacks(hideAlertRunnable)
+        handler.postDelayed(hideAlertRunnable, 5000)
     }
 
     private fun adjustAspectRatio(videoW: Int, videoH: Int) {
@@ -315,7 +442,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 seekBy(seekStepMs)
                 true
             }
-            KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                topTelemetryBar.visibility =
+                    if (topTelemetryBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                updateTelemetryText()
+                true
+            }
             KeyEvent.KEYCODE_DPAD_DOWN,
             KeyEvent.KEYCODE_MENU -> {
                 showHudTemporarily()
@@ -340,7 +472,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         } else {
             mp.start()
             playPauseBtn.text = "暂停"
-            handler.post(progressRunnable)
             showHudTemporarily()
         }
     }
@@ -385,17 +516,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun releasePlayer() {
+    private fun releaseAll() {
         isPrepared = false
         handler.removeCallbacksAndMessages(null)
         mediaPlayer?.apply {
-            try {
-                stop()
-            } catch (_: Exception) {
-            }
+            try { stop() } catch (_: Exception) {}
             release()
         }
         mediaPlayer = null
+        AdaptiveCacheProxy.stopCurrentSession()
     }
 
     override fun onPause() {
@@ -408,8 +537,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         super.onDestroy()
-        releasePlayer()
+        releaseAll()
     }
-
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 }
