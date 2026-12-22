@@ -1,1 +1,1 @@
-# MiTV-SPDIF-TST
+# MiTV-SPDIF-gemini
