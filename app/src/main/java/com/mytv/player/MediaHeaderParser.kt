@@ -235,7 +235,7 @@ object MediaHeaderParser {
             val id = reader.readEbmlId()
             if (id < 0) break
             val size = reader.readEbmlSize()
-            if (size <= 0) break
+            if (size < 0) break
             val entryEnd = minOf(tracksEnd, reader.pos + size)
             if (id == 0xAEL) { // TrackEntry
                 var trackType = 0
