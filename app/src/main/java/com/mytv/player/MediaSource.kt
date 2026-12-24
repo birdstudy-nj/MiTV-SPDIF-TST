@@ -57,9 +57,6 @@ object StorageHelper {
             canonicalPath.startsWith("/data")
     }
 
-    /**
-     * 列出电视内置存储与所有 Android 6/9+ 外接 U 盘挂载点
-     */
     fun detectStorageRoots(context: Context): List<StorageRoot> {
         val map = linkedMapOf<String, StorageRoot>()
 
@@ -77,7 +74,6 @@ object StorageHelper {
 
         addDir(Environment.getExternalStorageDirectory(), "电视内置存储", false)
 
-        // 系统标准接口反推外置存储根目录
         context.getExternalFilesDirs(null)?.forEach { appDir ->
             val p = appDir?.absolutePath ?: return@forEach
             val idx = p.indexOf("/Android/")
@@ -88,14 +84,12 @@ object StorageHelper {
             }
         }
 
-        // 标准 /storage 挂载点
         File("/storage").listFiles()?.forEach { dir ->
             if (dir.isDirectory && dir.name != "self" && dir.name != "emulated") {
                 addDir(dir, "外接U盘", true)
             }
         }
 
-        // 小米电视 Android 6 专属 U 盘挂载点
         listOf("/mnt/usb", "/mnt/udisk", "/mnt/usbotg", "/mnt/media_rw").forEach { base ->
             val baseDir = File(base)
             if (baseDir.exists() && baseDir.isDirectory) {
@@ -117,14 +111,10 @@ object StorageHelper {
         return map.values.toList()
     }
 
-    /**
-     * 严格筛选“外接且可写、可用空间 >= 400MB”的 U 盘目录用于第 3 档缓存，绝不返回电视内置闪存
-     */
     fun detectWritableUsbCacheDirs(context: Context): List<File> {
         val result = mutableListOf<File>()
         val candidates = mutableListOf<File>()
 
-        // 优先使用外接 U 盘上的应用专属目录（Android 6+ 对自身包目录通常有稳定写入权限）
         context.getExternalFilesDirs(null)?.drop(1)?.forEach { dir ->
             if (dir != null) candidates.add(dir)
         }
@@ -164,14 +154,12 @@ object StorageHelper {
 
     fun cleanAllTempCaches(context: Context): Int {
         var count = 0
-        // 清理外部 U 盘残留缓存
         detectStorageRoots(context).filter { it.isExternalUsb }.forEach { root ->
             count += deleteCacheFolder(File(root.path, ".shellplayer_cache"))
         }
         context.getExternalFilesDirs(null)?.forEach { dir ->
             if (dir != null) count += deleteCacheFolder(File(dir, ".shellplayer_cache"))
         }
-        // 清理 App 自身临时缓存目录（字幕/缩略图缓存）
         count += deleteCacheFolder(File(context.cacheDir, "shell_temp"))
         return count
     }
@@ -228,15 +216,14 @@ class LocalMediaSource : MediaSource {
 class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
 
     @Volatile
-    private var activeDialect: SmbDialect = resolveInitialDialect()
+    private var preferredDialect: SmbDialect? = resolvePreferredDialect()
 
-    private fun resolveInitialDialect(): SmbDialect {
-        if (config.dialect != SmbDialect.AUTO) return config.dialect
-        return if (config.negotiatedDialect.isNotBlank()) {
-            SmbDialect.fromName(config.negotiatedDialect)
-        } else {
-            SmbDialect.AUTO
+    private fun resolvePreferredDialect(): SmbDialect? {
+        if (config.negotiatedDialect.isNotBlank()) {
+            val d = SmbDialect.fromName(config.negotiatedDialect)
+            if (d != SmbDialect.AUTO) return d
         }
+        return if (config.dialect != SmbDialect.AUTO) config.dialect else null
     }
 
     private fun buildContext(dialect: SmbDialect): CIFSContext {
@@ -292,24 +279,24 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
     }
 
     private fun <T> executeWithAutoDialect(block: (CIFSContext, SmbDialect) -> T): T {
-        val candidates = if (activeDialect != SmbDialect.AUTO) {
-            listOf(activeDialect)
-        } else {
-            listOf(SmbDialect.SMB3, SmbDialect.SMB2, SmbDialect.SMB1)
-        }
+        // 固定自动探测顺序：优先已协商成功的版本，若失败则按 3.0 → 2.0 → 1.0 全兼容回退
+        val order = linkedSetOf<SmbDialect>()
+        preferredDialect?.let { order.add(it) }
+        order.add(SmbDialect.SMB3)
+        order.add(SmbDialect.SMB2)
+        order.add(SmbDialect.SMB1)
 
         var lastError: Exception? = null
-        for (dialect in candidates) {
+        for (dialect in order) {
             try {
                 val ctx = buildContext(dialect)
                 val result = block(ctx, dialect)
-                activeDialect = dialect
+                preferredDialect = dialect
                 return result
             } catch (e: SmbAuthException) {
-                throw e // 账密错误直接抛出，无需继续降级浪费时间
+                throw e
             } catch (e: Exception) {
                 lastError = e
-                // 网络根本不通时直接中断降级
                 if (isNetworkUnreachable(e)) throw e
             }
         }
@@ -323,7 +310,10 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
             val children = dir.listFiles() ?: return@executeWithAutoDialect emptyList()
 
             val subBases = children
-                .filter { !it.isDirectory && MediaFormats.isSubtitle(it.name.trimEnd('/')) }
+                .filter {
+                    val isDir = try { it.isDirectory } catch (_: Exception) { true }
+                    !isDir && MediaFormats.isSubtitle(it.name.trimEnd('/'))
+                }
                 .map { MediaFormats.baseNameOf(it.name.trimEnd('/')).lowercase(Locale.ROOT) }
                 .toSet()
 
@@ -333,12 +323,15 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
                 val rawName = child.name.trimEnd('/')
                 if (rawName.startsWith(".") || rawName.endsWith("$")) continue
                 val childRel = if (baseRel.isEmpty()) rawName else "$baseRel/$rawName"
-                if (child.isDirectory) {
-                    result.add(MediaEntry(rawName, childRel, true, 0L, child.lastModified()))
+                val isDir = try { child.isDirectory } catch (_: Exception) { true }
+                val mtime = try { child.lastModified() } catch (_: Exception) { 0L }
+                if (isDir) {
+                    result.add(MediaEntry(rawName, childRel, true, 0L, mtime))
                 } else if (MediaFormats.isVideo(rawName)) {
                     val baseName = MediaFormats.baseNameOf(rawName).lowercase(Locale.ROOT)
                     val hasSub = subBases.any { it == baseName || it.startsWith("$baseName.") }
-                    result.add(MediaEntry(rawName, childRel, false, child.length(), child.lastModified(), hasSub))
+                    val len = try { child.length() } catch (_: Exception) { 0L }
+                    result.add(MediaEntry(rawName, childRel, false, len, mtime, hasSub))
                 }
             }
             result
@@ -378,47 +371,39 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
         }
 
         /**
-         * 测试 SMB 连接：按 SMB 3.0 → 2.0 → 1.0 自动降级探测并返回真实协商版本与可用共享目录
+         * 固定按 SMB 3.0 → 2.0 → 1.0 全自动探测连接
          */
         fun testConnection(config: ShortcutItem): SmbTestResult {
             if (config.host.isBlank()) {
                 return SmbTestResult(false, null, "请填写服务器 IP 或主机名")
             }
-            val tryOrder = if (config.dialect == SmbDialect.AUTO) {
-                listOf(SmbDialect.SMB3, SmbDialect.SMB2, SmbDialect.SMB1)
-            } else {
-                listOf(config.dialect)
-            }
-
+            val tryOrder = listOf(SmbDialect.SMB3, SmbDialect.SMB2, SmbDialect.SMB1)
             val errors = mutableListOf<String>()
+
             for (dialect in tryOrder) {
                 try {
-                    val probeConfig = config.copy(dialect = dialect, negotiatedDialect = "")
+                    val probeConfig = config.copy(dialect = dialect, negotiatedDialect = dialect.name)
                     val source = SmbMediaSource(probeConfig)
                     val entries = source.listDirectory(config.path)
-                    val shares = if (config.share.isBlank()) {
+                    val shares = if (config.share.isBlank() && config.path.isBlank()) {
                         entries.filter { it.isDirectory }.map { it.name }
                     } else emptyList()
                     return SmbTestResult(
                         success = true,
                         negotiatedDialect = dialect,
-                        message = "连接成功 · 已协商协议：${dialect.label}（共 ${entries.size} 项）",
+                        message = "连接成功 · 已自动探测为 ${dialect.label}（共 ${entries.size} 项）",
                         shares = shares
                     )
                 } catch (e: SmbAuthException) {
-                    return SmbTestResult(false, null, "认证失败：账号或密码不正确（${e.message}）")
+                    return SmbTestResult(false, null, "认证失败：账号或密码不正确")
                 } catch (e: Exception) {
                     if (isNetworkUnreachable(e)) {
                         return SmbTestResult(false, null, "网络不通或端口超时：请检查 IP、端口或 VPN 是否在线")
                     }
-                    val msg = e.message ?: e.javaClass.simpleName
-                    if (msg.contains("BAD_NETWORK_NAME", ignoreCase = true)) {
-                        return SmbTestResult(false, null, "共享目录不存在：请检查共享名“${config.share}”，或留空自动枚举")
-                    }
-                    errors.add("${dialect.name}: $msg")
+                    errors.add("${dialect.name}: ${e.message ?: e.javaClass.simpleName}")
                 }
             }
-            return SmbTestResult(false, null, "所有 SMB 版本均协商失败：${errors.lastOrNull() ?: "未知错误"}")
+            return SmbTestResult(false, null, "SMB 3.0/2.0/1.0 均探测失败：${errors.lastOrNull() ?: "未知错误"}")
         }
     }
 }
