@@ -13,7 +13,7 @@ enum class SourceType {
 }
 
 enum class SmbDialect(val label: String) {
-    AUTO("自动 (3.0→2.0→1.0)"),
+    AUTO("自动探测"),
     SMB3("SMB 3.0"),
     SMB2("SMB 2.0"),
     SMB1("SMB 1.0");
@@ -22,6 +22,18 @@ enum class SmbDialect(val label: String) {
         fun fromName(name: String?): SmbDialect {
             return values().firstOrNull { it.name.equals(name, ignoreCase = true) } ?: AUTO
         }
+    }
+}
+
+enum class AspectMode(val label: String) {
+    ORIGINAL("原始比例"),
+    FILL("铺满全屏"),
+    RATIO_16_9("16:9"),
+    RATIO_4_3("4:3");
+
+    fun next(): AspectMode {
+        val all = values()
+        return all[(ordinal + 1) % all.size]
     }
 }
 
@@ -36,7 +48,7 @@ data class ShortcutItem(
     val password: String = "",
     val dialect: SmbDialect = SmbDialect.AUTO,
     val negotiatedDialect: String = "",
-    val path: String = "" // 本地绝对路径，或 SMB 相对共享的目录路径
+    val path: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -92,14 +104,78 @@ data class MediaEntry(
     val hasSubtitle: Boolean = false
 )
 
+data class PlaylistItem(
+    val name: String,
+    val path: String,
+    val size: Long
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("name", name)
+        put("path", path)
+        put("size", size)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): PlaylistItem {
+            return PlaylistItem(
+                name = obj.optString("name", ""),
+                path = obj.optString("path", ""),
+                size = obj.optLong("size", 0L)
+            )
+        }
+    }
+}
+
+data class PlaybackRecord(
+    val videoKey: String,
+    val fileName: String,
+    val filePath: String,
+    val fileSize: Long,
+    val positionMs: Long,
+    val durationMs: Long,
+    val updatedAt: Long,
+    val shortcutJson: String
+) {
+    fun progressPercent(): Int {
+        if (durationMs <= 0L) return 0
+        return ((positionMs * 100L) / durationMs).toInt().coerceIn(0, 100)
+    }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("videoKey", videoKey)
+        put("fileName", fileName)
+        put("filePath", filePath)
+        put("fileSize", fileSize)
+        put("positionMs", positionMs)
+        put("durationMs", durationMs)
+        put("updatedAt", updatedAt)
+        put("shortcutJson", shortcutJson)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): PlaybackRecord {
+            return PlaybackRecord(
+                videoKey = obj.optString("videoKey", ""),
+                fileName = obj.optString("fileName", ""),
+                filePath = obj.optString("filePath", ""),
+                fileSize = obj.optLong("fileSize", 0L),
+                positionMs = obj.optLong("positionMs", 0L),
+                durationMs = obj.optLong("durationMs", 0L),
+                updatedAt = obj.optLong("updatedAt", 0L),
+                shortcutJson = obj.optString("shortcutJson", "")
+            )
+        }
+    }
+}
+
 data class AppSettings(
-    val usbCachePath: String = "", // 空串表示禁用第3档落盘，仅使用纯内存缓存
+    val usbCachePath: String = "",
     val tmdbApiKey: String = "",
     val tmdbProxyHost: String = ""
 )
 
 data class CacheStats(
-    val tier: Int,             // 1=默认内存, 2=扩容内存, 3=外接U盘
+    val tier: Int,
     val tierLabel: String,
     val bufferedBytes: Long,
     val maxBytes: Long,
@@ -112,9 +188,11 @@ data class CacheStats(
 object AppStore {
     private const val PREF_NAME = "shell_player_v1"
     private const val KEY_SHORTCUTS = "shortcuts_json"
+    private const val KEY_RECORDS = "playback_records_json"
     private const val KEY_USB_CACHE = "usb_cache_path"
     private const val KEY_TMDB_KEY = "tmdb_api_key"
     private const val KEY_TMDB_PROXY = "tmdb_proxy_host"
+    private const val MAX_RECORDS = 60
 
     fun getShortcuts(context: Context): MutableList<ShortcutItem> {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -157,6 +235,76 @@ object AppStore {
 
     fun findShortcut(context: Context, id: String): ShortcutItem? {
         return getShortcuts(context).firstOrNull { it.id == id }
+    }
+
+    // ==================== 断点续播与最近观看 ====================
+
+    fun videoKeyOf(shortcut: ShortcutItem, filePath: String): String {
+        return when (shortcut.type) {
+            SourceType.LOCAL -> "local:$filePath"
+            SourceType.SMB -> {
+                val sharePart = shortcut.share.trim('/')
+                val relPart = filePath.trim('/')
+                val fullRel = listOf(sharePart, relPart).filter { it.isNotBlank() }.joinToString("/")
+                "smb:${shortcut.host}:${shortcut.port}/$fullRel"
+            }
+        }
+    }
+
+    fun getPlaybackRecords(context: Context): MutableList<PlaybackRecord> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_RECORDS, "[]") ?: "[]"
+        val list = mutableListOf<PlaybackRecord>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val r = PlaybackRecord.fromJson(arr.getJSONObject(i))
+                if (r.videoKey.isNotBlank()) list.add(r)
+            }
+        } catch (_: Exception) {
+        }
+        return list.sortedByDescending { it.updatedAt }.toMutableList()
+    }
+
+    fun getRecentRecords(context: Context, limit: Int = 4): List<PlaybackRecord> {
+        return getPlaybackRecords(context).take(limit)
+    }
+
+    fun getProgressMap(context: Context): Map<String, PlaybackRecord> {
+        return getPlaybackRecords(context).associateBy { it.videoKey }
+    }
+
+    fun getProgress(context: Context, videoKey: String): PlaybackRecord? {
+        return getPlaybackRecords(context).firstOrNull { it.videoKey == videoKey }
+    }
+
+    fun saveProgress(context: Context, record: PlaybackRecord) {
+        val list = getPlaybackRecords(context).filterNot { it.videoKey == record.videoKey }.toMutableList()
+        list.add(0, record)
+        val trimmed = list.take(MAX_RECORDS)
+        val arr = JSONArray()
+        trimmed.forEach { arr.put(it.toJson()) }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_RECORDS, arr.toString())
+            .apply()
+    }
+
+    fun removePlaybackRecord(context: Context, videoKey: String) {
+        val list = getPlaybackRecords(context).filterNot { it.videoKey == videoKey }
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_RECORDS, arr.toString())
+            .apply()
+    }
+
+    fun clearPlaybackRecords(context: Context) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_RECORDS, "[]")
+            .apply()
     }
 
     fun getSettings(context: Context): AppSettings {
@@ -234,11 +382,20 @@ object MediaFormats {
             String.format(Locale.US, "%.0f KB/s", bytesPerSec / 1024.0)
         }
     }
+
+    fun formatDuration(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val h = totalSec / 3600
+        val m = (totalSec % 3600) / 60
+        val s = totalSec % 60
+        return if (h > 0) {
+            String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        } else {
+            String.format(Locale.US, "%02d:%02d", m, s)
+        }
+    }
 }
 
-/**
- * 自然数字排序：保证 第2集 / E02 排在 第10集 / E10 前面
- */
 object NaturalOrderComparator : Comparator<String> {
     override fun compare(a: String, b: String): Int {
         var ia = 0
