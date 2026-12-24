@@ -18,7 +18,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class WebConfigServer(
     private val context: Context,
-    private val onDataChanged: () -> Unit
+    private val onDataChanged: () -> Unit,
+    private val onOpenSmbOnTv: (ShortcutItem) -> Unit
 ) {
     private var serverSocket: ServerSocket? = null
     private val running = AtomicBoolean(false)
@@ -111,28 +112,22 @@ class WebConfigServer(
                     }
                     sendResponse(output, "200 OK", "application/json; charset=utf-8", resp.toString())
                 }
-                method == "POST" && path == "/api/test-smb" -> {
+                method == "POST" && path == "/api/test-and-open" -> {
                     val json = JSONObject(bodyStr)
                     val probe = parseSmbFromJson(json)
                     val res = SmbMediaSource.testConnection(probe)
                     val out = JSONObject().apply {
                         put("success", res.success)
                         put("message", res.message)
-                        put("dialect", res.negotiatedDialect?.name ?: "")
-                        put("shares", JSONArray(res.shares))
+                    }
+                    if (res.success) {
+                        val readyItem = probe.copy(
+                            dialect = SmbDialect.AUTO,
+                            negotiatedDialect = res.negotiatedDialect?.name ?: ""
+                        )
+                        onOpenSmbOnTv(readyItem)
                     }
                     sendResponse(output, "200 OK", "application/json; charset=utf-8", out.toString())
-                }
-                method == "POST" && path == "/api/add-smb" -> {
-                    val json = JSONObject(bodyStr)
-                    val item = parseSmbFromJson(json)
-                    if (item.host.isBlank()) {
-                        sendResponse(output, "400 Bad Request", "application/json; charset=utf-8", """{"ok":false,"msg":"IP 不能为空"}""")
-                        return
-                    }
-                    AppStore.addOrUpdateShortcut(context, item)
-                    onDataChanged()
-                    sendResponse(output, "200 OK", "application/json; charset=utf-8", """{"ok":true}""")
                 }
                 method == "POST" && path == "/api/delete" -> {
                     val id = JSONObject(bodyStr).optString("id")
@@ -167,22 +162,17 @@ class WebConfigServer(
 
     private fun parseSmbFromJson(json: JSONObject): ShortcutItem {
         val host = json.optString("host").trim()
-        val share = json.optString("share").trim().trim('/')
-        val subPath = json.optString("path").trim().trim('/')
-        val name = json.optString("name").trim().ifBlank {
-            if (share.isNotBlank()) "$host/$share" else host
-        }
         return ShortcutItem(
-            name = name,
+            name = host,
             type = SourceType.SMB,
             host = host,
             port = json.optInt("port", 445).takeIf { it > 0 } ?: 445,
-            share = share,
+            share = "",
             username = json.optString("username").trim(),
             password = json.optString("password"),
-            dialect = SmbDialect.fromName(json.optString("dialect", "AUTO")),
-            negotiatedDialect = json.optString("negotiatedDialect", ""),
-            path = subPath
+            dialect = SmbDialect.AUTO,
+            negotiatedDialect = "",
+            path = ""
         )
     }
 
@@ -220,45 +210,34 @@ body{background:#0f1115;color:#f5f7fa;font-family:-apple-system,sans-serif;margi
 .card{background:#1b1f27;border:1px solid #2a303c;border-radius:10px;padding:16px;margin-bottom:14px}
 h2{margin:0 0 12px;font-size:18px;color:#fff}
 label{display:block;font-size:13px;color:#9aa4b2;margin:8px 0 4px}
-input,select{width:100%;box-sizing:border-box;padding:10px;border-radius:6px;border:1px solid #333b4a;background:#12151c;color:#fff;font-size:15px}
+input{width:100%;box-sizing:border-box;padding:10px;border-radius:6px;border:1px solid #333b4a;background:#12151c;color:#fff;font-size:15px}
 .row{display:flex;gap:10px;margin-top:12px}
 button{flex:1;padding:11px;border:none;border-radius:6px;font-size:15px;color:#fff;background:#2979ff;cursor:pointer}
-button.sec{background:#374151}
 button.del{flex:0 0 auto;background:#c62828;padding:6px 12px;font-size:13px}
 #msg{margin-top:10px;font-size:14px;color:#80cbc4;white-space:pre-wrap}
+.tip{font-size:12px;color:#9aa4b2;margin-top:6px}
 .item{display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid #2a303c}
 .sub{font-size:12px;color:#9aa4b2}
 </style>
 </head>
 <body>
 <div class="card">
-  <h2>添加 SMB 快捷目录</h2>
-  <label>快捷方式名称（可选）</label><input id="name" placeholder="例如：NAS 4K电影 或 VPN 影库">
+  <h2>连接 SMB 服务器（自动探测 3.0/2.0/1.0）</h2>
   <label>服务器 IP / 主机名 *</label><input id="host" placeholder="192.168.1.9">
   <label>端口（默认 445）</label><input id="port" type="number" value="445">
-  <label>共享名（可留空，连接后在电视上浏览选择）</label><input id="share" placeholder="Movies">
-  <label>子目录路径（可选，如 电影/4K）</label><input id="path" placeholder="">
   <label>用户名（匿名访问留空）</label><input id="username">
   <label>密码</label><input id="password" type="password">
-  <label>SMB 协议版本</label>
-  <select id="dialect">
-    <option value="AUTO">自动协商 (SMB 3.0 → 2.0 → 1.0)</option>
-    <option value="SMB3">强制 SMB 3.0</option>
-    <option value="SMB2">强制 SMB 2.0</option>
-    <option value="SMB1">强制 SMB 1.0</option>
-  </select>
-  <input type="hidden" id="negotiated">
   <div class="row">
-    <button class="sec" onclick="testSmb()">测试连接</button>
-    <button onclick="saveSmb()">钉到电视首页</button>
+    <button onclick="testAndOpen()">连接测试并在电视直接进入</button>
   </div>
+  <div class="tip">测试成功后电视会自动进入目录浏览，找到想看的文件夹点【保存并钉到首页】即可。</div>
   <div id="msg"></div>
 </div>
 
 <div class="card">
   <h2>TMDB 配置（预留 V4 按需影片信息）</h2>
   <label>TMDB API Key</label><input id="tmdbKey" placeholder="输入你自己的 TMDB Key">
-  <label>自定义反代域名（可选，解决国内直连超时）</label><input id="tmdbProxy" placeholder="例如 https://api.tmdb.org">
+  <label>自定义反代域名（可选）</label><input id="tmdbProxy" placeholder="例如 https://api.tmdb.org">
   <div class="row"><button onclick="saveSettings()">保存设置</button></div>
 </div>
 
@@ -268,39 +247,21 @@ button.del{flex:0 0 auto;background:#c62828;padding:6px 12px;font-size:13px}
 </div>
 
 <script>
-function payload(){
-  return {
-    name: document.getElementById('name').value,
-    host: document.getElementById('host').value,
-    port: parseInt(document.getElementById('port').value || '445'),
-    share: document.getElementById('share').value,
-    path: document.getElementById('path').value,
-    username: document.getElementById('username').value,
-    password: document.getElementById('password').value,
-    dialect: document.getElementById('dialect').value,
-    negotiatedDialect: document.getElementById('negotiated').value
-  };
-}
-async function testSmb(){
-  document.getElementById('msg').innerText = '正在按 3.0→2.0→1.0 探测连接...';
-  const r = await fetch('/api/test-smb',{method:'POST',body:JSON.stringify(payload())});
+async function testAndOpen(){
+  document.getElementById('msg').style.color = '#ffa726';
+  document.getElementById('msg').innerText = '正在自动探测 SMB 3.0 → 2.0 → 1.0...';
+  const r = await fetch('/api/test-and-open',{
+    method:'POST',
+    body:JSON.stringify({
+      host: document.getElementById('host').value,
+      port: parseInt(document.getElementById('port').value || '445'),
+      username: document.getElementById('username').value,
+      password: document.getElementById('password').value
+    })
+  });
   const d = await r.json();
   document.getElementById('msg').style.color = d.success ? '#80cbc4' : '#ef9a9a';
-  let txt = d.message;
-  if(d.dialect) document.getElementById('negotiated').value = d.dialect;
-  if(d.shares && d.shares.length) txt += '\n发现共享目录：' + d.shares.join(', ');
-  document.getElementById('msg').innerText = txt;
-}
-async function saveSmb(){
-  const r = await fetch('/api/add-smb',{method:'POST',body:JSON.stringify(payload())});
-  const d = await r.json();
-  if(d.ok){
-    document.getElementById('msg').style.color = '#80cbc4';
-    document.getElementById('msg').innerText = '已同步到电视首页！';
-    loadState();
-  } else {
-    alert(d.msg || '保存失败');
-  }
+  document.getElementById('msg').innerText = d.success ? (d.message + '\n电视端已自动进入浏览！') : d.message;
 }
 async function delItem(id){
   await fetch('/api/delete',{method:'POST',body:JSON.stringify({id})});
@@ -321,7 +282,7 @@ async function loadState(){
   const el = document.getElementById('list');
   if(!d.shortcuts.length){ el.innerText = '暂无快捷方式'; return; }
   el.innerHTML = d.shortcuts.map(x =>
-    '<div class="item"><div><div>' + x.name + '</div><div class="sub">' + x.type + ' · ' + (x.host || x.path) + '</div></div>' +
+    '<div class="item"><div><div>' + x.name + '</div><div class="sub">' + x.type + ' · ' + (x.host ? (x.host + '/' + x.path) : x.path) + '</div></div>' +
     '<button class="del" onclick="delItem(\'' + x.id + '\')">删除</button></div>'
   ).join('');
 }
