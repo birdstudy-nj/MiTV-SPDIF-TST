@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -19,6 +20,7 @@ import android.widget.GridView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
@@ -27,11 +29,14 @@ import java.io.File
 
 class MainActivity : Activity() {
 
+    private lateinit var recentSection: LinearLayout
+    private lateinit var recentRow: LinearLayout
     private lateinit var gridView: GridView
     private lateinit var emptyHint: TextView
-    private lateinit var footerHint: TextView
+
     private val shortcuts = mutableListOf<ShortcutItem>()
     private var webServer: WebConfigServer? = null
+    private var qrDialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -41,6 +46,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        refreshRecent()
         refreshGrid()
     }
 
@@ -53,14 +59,19 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(UiKit.BG_ROOT)
-            setPadding(UiKit.dp(this@MainActivity, 32), UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 32), UiKit.dp(this@MainActivity, 18))
+            setPadding(
+                UiKit.dp(this@MainActivity, 32),
+                UiKit.dp(this@MainActivity, 20),
+                UiKit.dp(this@MainActivity, 32),
+                UiKit.dp(this@MainActivity, 16)
+            )
         }
 
-        // 顶部栏
+        // 顶栏
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 18))
+            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 14))
         }
 
         val titleCol = LinearLayout(this).apply {
@@ -69,11 +80,11 @@ class MainActivity : Activity() {
         }
         titleCol.addView(TextView(this).apply {
             text = "外壳播放器"
-            textSize = 26f
+            textSize = 25f
             setTextColor(UiKit.TEXT_PRIMARY)
         })
         titleCol.addView(TextView(this).apply {
-            text = "原生硬件内核 · 音频直通 · 三档自适应抗 VPN 缓冲"
+            text = "系统原生内核 · 音频直通 · 自适应抗 VPN 缓冲"
             textSize = 12f
             setTextColor(UiKit.TEXT_SECONDARY)
         })
@@ -94,26 +105,48 @@ class MainActivity : Activity() {
             topBar.addView(btn)
         }
 
-        addTopBtn("+ 添加 SMB", accent = true) { showAddSmbDialog() }
+        addTopBtn("+ 连接 SMB", accent = true) { showAddSmbDialog() }
         addTopBtn("+ 本地 / U盘") { showLocalFolderPicker() }
         addTopBtn("扫码配置") { showQrConfigDialog() }
         addTopBtn("设置") { showSettingsDialog() }
         root.addView(topBar)
 
-        // 快捷文件夹区标题
+        // 最近观看窄栏（有历史记录时自动显示）
+        recentSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 14))
+            visibility = View.GONE
+        }
+        recentSection.addView(TextView(this).apply {
+            text = "最近观看（点击直接续播，长按清除）"
+            textSize = 15f
+            setTextColor(UiKit.TEXT_SECONDARY)
+            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 8))
+        })
+        recentRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        recentSection.addView(recentRow)
+        root.addView(recentSection)
+
+        // 快捷文件夹区
         root.addView(TextView(this).apply {
             text = "我的快捷文件夹"
             textSize = 17f
             setTextColor(UiKit.TEXT_PRIMARY)
-            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 12))
+            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 10))
         })
 
         emptyHint = TextView(this).apply {
-            text = "首页还没有快捷文件夹。\n按上方【+ 添加 SMB】、【+ 本地 / U盘】或【扫码配置】，把常用的电影文件夹钉到这里。"
+            text = "首页还没有快捷文件夹。\n点上方【+ 连接 SMB】测试进入目录后，再点【保存并钉到首页】即可将常用电影目录固定在此。"
             textSize = 16f
             setTextColor(UiKit.TEXT_SECONDARY)
             gravity = Gravity.CENTER
-            setPadding(0, UiKit.dp(this@MainActivity, 60), 0, UiKit.dp(this@MainActivity, 60))
+            setPadding(0, UiKit.dp(this@MainActivity, 48), 0, UiKit.dp(this@MainActivity, 48))
             visibility = View.GONE
         }
         root.addView(emptyHint)
@@ -137,15 +170,114 @@ class MainActivity : Activity() {
         }
         root.addView(gridView)
 
-        footerHint = TextView(this).apply {
-            text = "提示：选中卡片按【确定键】进入目录，按【菜单键 / 长按确定】可测试连接、重命名或删除"
+        root.addView(TextView(this).apply {
+            text = "提示：选中卡片按【确定键】进入，按【菜单键 / 长按确定】可测试、重命名或删除"
             textSize = 12f
             setTextColor(UiKit.TEXT_MUTED)
-            setPadding(0, UiKit.dp(this@MainActivity, 10), 0, 0)
-        }
-        root.addView(footerHint)
+            setPadding(0, UiKit.dp(this@MainActivity, 8), 0, 0)
+        })
 
         setContentView(root)
+    }
+
+    private fun refreshRecent() {
+        val recent = AppStore.getRecentRecords(this, 4)
+        recentRow.removeAllViews()
+        if (recent.isEmpty()) {
+            recentSection.visibility = View.GONE
+            return
+        }
+        recentSection.visibility = View.VISIBLE
+
+        recent.forEachIndexed { idx, rec ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                isFocusable = true
+                isClickable = true
+                background = UiKit.focusableCardBg(this@MainActivity, 8)
+                setPadding(
+                    UiKit.dp(this@MainActivity, 12),
+                    UiKit.dp(this@MainActivity, 10),
+                    UiKit.dp(this@MainActivity, 12),
+                    UiKit.dp(this@MainActivity, 10)
+                )
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx > 0) leftMargin = UiKit.dp(this@MainActivity, 10)
+                }
+                UiKit.attachScaleFocus(this)
+                setOnClickListener { resumeRecentRecord(rec) }
+                setOnLongClickListener {
+                    showRecentMenu(rec)
+                    true
+                }
+            }
+
+            card.addView(TextView(this).apply {
+                text = rec.fileName
+                textSize = 14f
+                setTextColor(UiKit.TEXT_PRIMARY)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+
+            val timeText = if (rec.durationMs > 0) {
+                "${MediaFormats.formatDuration(rec.positionMs)} / ${MediaFormats.formatDuration(rec.durationMs)}"
+            } else {
+                "上次观看"
+            }
+            card.addView(TextView(this).apply {
+                text = timeText
+                textSize = 11f
+                setTextColor(UiKit.TEXT_SECONDARY)
+                setPadding(0, UiKit.dp(this@MainActivity, 4), 0, UiKit.dp(this@MainActivity, 5))
+            })
+
+            val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = rec.progressPercent()
+                progressDrawable = UiKit.createThreeColorSeekDrawable(this@MainActivity)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    UiKit.dp(this@MainActivity, 4)
+                )
+            }
+            card.addView(bar)
+            recentRow.addView(card)
+        }
+    }
+
+    private fun resumeRecentRecord(rec: PlaybackRecord) {
+        if (rec.shortcutJson.isBlank()) {
+            Toast.makeText(this, "该记录缺少来源信息，无法续播", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(this, PlayerActivity::class.java).apply {
+            putExtra("shortcut_json", rec.shortcutJson)
+            putExtra("file_path", rec.filePath)
+            putExtra("file_name", rec.fileName)
+            putExtra("file_size", rec.fileSize)
+        }
+        startActivity(intent)
+    }
+
+    private fun showRecentMenu(rec: PlaybackRecord) {
+        val items = arrayOf("立即续播", "删除此条记录", "清空全部最近观看")
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(rec.fileName)
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> resumeRecentRecord(rec)
+                    1 -> {
+                        AppStore.removePlaybackRecord(this, rec.videoKey)
+                        refreshRecent()
+                    }
+                    2 -> {
+                        AppStore.clearPlaybackRecords(this)
+                        refreshRecent()
+                    }
+                }
+            }
+            .show()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -197,16 +329,16 @@ class MainActivity : Activity() {
                     background = UiKit.focusableCardBg(this@MainActivity, 10)
                     setPadding(
                         UiKit.dp(this@MainActivity, 18),
-                        UiKit.dp(this@MainActivity, 16),
+                        UiKit.dp(this@MainActivity, 14),
                         UiKit.dp(this@MainActivity, 18),
-                        UiKit.dp(this@MainActivity, 16)
+                        UiKit.dp(this@MainActivity, 14)
                     )
                     alpha = if (isLocalOnline) 1.0f else 0.55f
                 }
 
                 val badgeText = when (item.type) {
                     SourceType.SMB -> {
-                        val ver = item.negotiatedDialect.ifBlank { item.dialect.name }
+                        val ver = item.negotiatedDialect.ifBlank { "AUTO" }
                         "SMB · $ver"
                     }
                     SourceType.LOCAL -> {
@@ -239,10 +371,11 @@ class MainActivity : Activity() {
 
                 card.addView(TextView(this@MainActivity).apply {
                     text = item.name
-                    textSize = 19f
+                    textSize = 18f
                     setTextColor(UiKit.TEXT_PRIMARY)
                     maxLines = 1
-                    setPadding(0, UiKit.dp(this@MainActivity, 12), 0, UiKit.dp(this@MainActivity, 6))
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, UiKit.dp(this@MainActivity, 10), 0, UiKit.dp(this@MainActivity, 4))
                 })
 
                 card.addView(TextView(this@MainActivity).apply {
@@ -250,6 +383,7 @@ class MainActivity : Activity() {
                     textSize = 12f
                     setTextColor(UiKit.TEXT_SECONDARY)
                     maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
                 })
 
                 return card
@@ -268,11 +402,18 @@ class MainActivity : Activity() {
         startActivity(intent)
     }
 
+    private fun openTemporarySmb(item: ShortcutItem) {
+        val intent = Intent(this, BrowserActivity::class.java).apply {
+            putExtra("shortcut_json", item.toJson().toString())
+        }
+        startActivity(intent)
+    }
+
     private fun showShortcutMenu(item: ShortcutItem) {
         val options = mutableListOf("打开目录", "重命名快捷方式", "删除快捷方式")
         if (item.type == SourceType.SMB) {
             options.add(1, "测试 SMB 连接")
-            options.add(2, "编辑 SMB 配置")
+            options.add(2, "编辑 SMB 账号/IP")
         }
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(item.name)
@@ -280,7 +421,7 @@ class MainActivity : Activity() {
                 when (options[which]) {
                     "打开目录" -> openShortcut(item)
                     "测试 SMB 连接" -> runQuickSmbTest(item)
-                    "编辑 SMB 配置" -> showAddSmbDialog(item)
+                    "编辑 SMB 账号/IP" -> showAddSmbDialog(item)
                     "重命名快捷方式" -> showRenameDialog(item)
                     "删除快捷方式" -> {
                         AppStore.deleteShortcut(this, item.id)
@@ -293,7 +434,7 @@ class MainActivity : Activity() {
     }
 
     private fun runQuickSmbTest(item: ShortcutItem) {
-        Toast.makeText(this, "正在测试 SMB 连接...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "正在自动探测 SMB 3.0 → 2.0 → 1.0...", Toast.LENGTH_SHORT).show()
         Thread {
             val res = SmbMediaSource.testConnection(item)
             if (res.success && res.negotiatedDialect != null) {
@@ -328,6 +469,9 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /**
+     * 精简 SMB 连接弹窗：隐藏共享名、子目录与协议选择；点「连接测试」成功后直接进入目录浏览
+     */
     private fun showAddSmbDialog(editing: ShortcutItem? = null) {
         val scroll = ScrollView(this)
         val container = LinearLayout(this).apply {
@@ -336,78 +480,57 @@ class MainActivity : Activity() {
             setPadding(UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16))
         }
 
-        val nameInput = UiKit.darkEditText(this, "例如：NAS 电影 / VPN 影库", editing?.name ?: "")
+        val nameInput = if (editing != null) UiKit.darkEditText(this, "快捷名称", editing.name) else null
         val hostInput = UiKit.darkEditText(this, "服务器 IP，如 192.168.1.9", editing?.host ?: "")
         val portInput = UiKit.darkEditText(this, "默认 445", (editing?.port ?: 445).toString()).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
         }
-        val shareInput = UiKit.darkEditText(this, "共享名（可留空，连接后自动列共享）", editing?.share ?: "")
-        val pathInput = UiKit.darkEditText(this, "子目录路径（可选，如 电影/4K）", editing?.path ?: "")
         val userInput = UiKit.darkEditText(this, "用户名（匿名访客可留空）", editing?.username ?: "")
         val passInput = UiKit.darkEditText(this, "密码", editing?.password ?: "").apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
 
-        val dialectSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                SmbDialect.values().map { it.label }
-            )
-            setSelection(SmbDialect.values().indexOf(editing?.dialect ?: SmbDialect.AUTO).coerceAtLeast(0))
-        }
-
         val statusView = TextView(this).apply {
-            text = "提示：手机【扫码配置】可免遥控器打字"
+            text = "系统将自动探测 SMB 3.0 → 2.0 → 1.0；测试成功后直接进入浏览，进入目标目录再点【保存并钉到首页】。"
             textSize = 13f
             setTextColor(UiKit.TEXT_SECONDARY)
-            setPadding(0, UiKit.dp(this@MainActivity, 8), 0, UiKit.dp(this@MainActivity, 10))
+            setPadding(0, UiKit.dp(this@MainActivity, 6), 0, UiKit.dp(this@MainActivity, 12))
         }
 
-        var negotiatedVer = editing?.negotiatedDialect ?: ""
-
-        fun buildDraft(): ShortcutItem {
+        fun buildDraft(negotiated: String = editing?.negotiatedDialect ?: ""): ShortcutItem {
             val host = hostInput.text.toString().trim()
-            val share = shareInput.text.toString().trim().trim('/')
-            val sub = pathInput.text.toString().trim().trim('/')
-            val name = nameInput.text.toString().trim().ifBlank {
-                if (share.isNotBlank()) "$host/$share" else host
-            }
+            val label = nameInput?.text?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: host
             return ShortcutItem(
                 id = editing?.id ?: java.util.UUID.randomUUID().toString(),
-                name = name,
+                name = label,
                 type = SourceType.SMB,
                 host = host,
                 port = portInput.text.toString().trim().toIntOrNull() ?: 445,
-                share = share,
+                share = editing?.share ?: "",
                 username = userInput.text.toString().trim(),
                 password = passInput.text.toString(),
-                dialect = SmbDialect.values()[dialectSpinner.selectedItemPosition],
-                negotiatedDialect = negotiatedVer,
-                path = sub
+                dialect = SmbDialect.AUTO,
+                negotiatedDialect = negotiated,
+                path = editing?.path ?: ""
             )
         }
 
-        container.addView(UiKit.fieldLabel(this, "快捷名称（可选）"))
-        container.addView(nameInput)
+        if (nameInput != null) {
+            container.addView(UiKit.fieldLabel(this, "快捷名称"))
+            container.addView(nameInput)
+        }
         container.addView(UiKit.fieldLabel(this, "主机 IP *"))
         container.addView(hostInput)
         container.addView(UiKit.fieldLabel(this, "端口"))
         container.addView(portInput)
-        container.addView(UiKit.fieldLabel(this, "共享目录名（可留空）"))
-        container.addView(shareInput)
-        container.addView(UiKit.fieldLabel(this, "子目录（可选）"))
-        container.addView(pathInput)
         container.addView(UiKit.fieldLabel(this, "用户名"))
         container.addView(userInput)
         container.addView(UiKit.fieldLabel(this, "密码"))
         container.addView(passInput)
-        container.addView(UiKit.fieldLabel(this, "SMB 协议版本"))
-        container.addView(dialectSpinner)
         container.addView(statusView)
 
         val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(if (editing == null) "添加 SMB 网络源" else "编辑 SMB 网络源")
+            .setTitle(if (editing == null) "连接 SMB 服务器" else "编辑 SMB 快捷方式")
             .setView(scroll.apply { addView(container) })
             .create()
 
@@ -416,50 +539,64 @@ class MainActivity : Activity() {
             gravity = Gravity.END
         }
 
-        val testBtn = UiKit.tvButton(this, "测试连接") {
-            val draft = buildDraft()
-            statusView.setTextColor(UiKit.ACCENT_ORANGE)
-            statusView.text = "正在按 3.0 → 2.0 → 1.0 探测连接..."
-            Thread {
-                val res = SmbMediaSource.testConnection(draft)
-                runOnUiThread {
-                    statusView.setTextColor(if (res.success) UiKit.ACCENT_GREEN else Color.parseColor("#EF9A9A"))
-                    val extra = if (res.shares.isNotEmpty()) "\n发现共享：${res.shares.joinToString(", ")}" else ""
-                    statusView.text = res.message + extra
-                    if (res.success && res.negotiatedDialect != null) {
-                        negotiatedVer = res.negotiatedDialect.name
-                    }
-                }
-            }.start()
-        }
-
-        val saveBtn = UiKit.tvButton(this, "保存并钉到首页", normalColor = UiKit.ACCENT_BLUE) {
+        val testBtn = UiKit.tvButton(
+            this,
+            if (editing == null) "连接测试并进入" else "连接测试",
+            normalColor = UiKit.ACCENT_BLUE
+        ) {
             val draft = buildDraft()
             if (draft.host.isBlank()) {
                 statusView.setTextColor(Color.parseColor("#EF9A9A"))
                 statusView.text = "请先填写服务器 IP 地址"
                 return@tvButton
             }
-            AppStore.addOrUpdateShortcut(this, draft)
-            refreshGrid()
-            dialog.dismiss()
-            Toast.makeText(this, "已添加至首页", Toast.LENGTH_SHORT).show()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = UiKit.dp(this@MainActivity, 12) }
+            statusView.setTextColor(UiKit.ACCENT_ORANGE)
+            statusView.text = "正在自动探测 SMB 3.0 → 2.0 → 1.0..."
+            Thread {
+                val res = SmbMediaSource.testConnection(draft)
+                runOnUiThread {
+                    if (res.success) {
+                        val ready = draft.copy(negotiatedDialect = res.negotiatedDialect?.name ?: "")
+                        Toast.makeText(this, res.message, Toast.LENGTH_SHORT).show()
+                        if (editing != null) {
+                            AppStore.addOrUpdateShortcut(this, ready)
+                            refreshGrid()
+                            dialog.dismiss()
+                            openShortcut(ready)
+                        } else {
+                            // 新连接：不强制写入首页，直接跳转浏览目录
+                            dialog.dismiss()
+                            openTemporarySmb(ready)
+                        }
+                    } else {
+                        statusView.setTextColor(Color.parseColor("#EF9A9A"))
+                        statusView.text = res.message
+                    }
+                }
+            }.start()
+        }
+        btnRow.addView(testBtn)
+
+        if (editing != null) {
+            val saveBtn = UiKit.tvButton(this, "仅保存修改") {
+                val draft = buildDraft()
+                if (draft.host.isBlank()) return@tvButton
+                AppStore.addOrUpdateShortcut(this, draft)
+                refreshGrid()
+                dialog.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { leftMargin = UiKit.dp(this@MainActivity, 10) }
+            }
+            btnRow.addView(saveBtn)
         }
 
-        btnRow.addView(testBtn)
-        btnRow.addView(saveBtn)
         container.addView(btnRow)
         dialog.show()
     }
 
-    /**
-     * 手动选择本地存储或外接 U 盘文件夹，支持逐级深入后一键钉到首页
-     */
     private fun showLocalFolderPicker() {
         val roots = StorageHelper.detectStorageRoots(this)
         if (roots.isEmpty()) {
@@ -499,7 +636,7 @@ class MainActivity : Activity() {
             .setView(container)
             .create()
 
-        val pinBtn = UiKit.tvButton(this, "选定当前目录并钉到首页", normalColor = UiKit.ACCENT_BLUE) {
+        val pinBtn = UiKit.tvButton(this, "保存并钉到首页", normalColor = UiKit.ACCENT_BLUE) {
             val target = currentDir
             if (target == null) {
                 Toast.makeText(this, "请先点进一个存储设备或文件夹", Toast.LENGTH_SHORT).show()
@@ -512,7 +649,7 @@ class MainActivity : Activity() {
             )
             refreshGrid()
             dialog.dismiss()
-            Toast.makeText(this, "已钉到首页：$label", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已保存并钉到首页：$label", Toast.LENGTH_SHORT).show()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -571,9 +708,16 @@ class MainActivity : Activity() {
 
     private fun showQrConfigDialog() {
         webServer?.stop()
-        val server = WebConfigServer(this) {
-            runOnUiThread { refreshGrid() }
-        }
+        val server = WebConfigServer(
+            context = this,
+            onDataChanged = { runOnUiThread { refreshGrid() } },
+            onOpenSmbOnTv = { readySmb ->
+                runOnUiThread {
+                    qrDialog?.dismiss()
+                    openTemporarySmb(readySmb)
+                }
+            }
+        )
         val url = server.start()
         if (url == null) {
             Toast.makeText(this, "启动局域网配置服务失败，请检查电视网络连接", Toast.LENGTH_LONG).show()
@@ -605,19 +749,20 @@ class MainActivity : Activity() {
         })
 
         box.addView(TextView(this).apply {
-            text = "在手机上提交 SMB 配置后，电视首页会自动刷新。\n关闭此窗口后配置服务将自动停止。"
+            text = "在手机输入 SMB 信息点测试后，电视将自动进入目录浏览。"
             textSize = 12f
             gravity = Gravity.CENTER
             setTextColor(UiKit.TEXT_SECONDARY)
         })
 
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        qrDialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("手机扫码配置")
             .setView(box)
             .setPositiveButton("完成并关闭") { d, _ -> d.dismiss() }
             .setOnDismissListener {
                 webServer?.stop()
                 webServer = null
+                qrDialog = null
             }
             .show()
     }
