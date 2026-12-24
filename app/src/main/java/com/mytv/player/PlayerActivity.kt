@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaFormat
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
@@ -17,13 +18,13 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import android.view.WindowManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -33,9 +34,10 @@ import java.util.Locale
 class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private data class AudioTrackOption(
-        val mediaPlayerIndex: Int,
+        val mediaPlayerIndex: Int, // -1 表示文件头解析到了，但当前设备系统内核未暴露该轨道
         val label: String,
-        val shortFormat: String
+        val shortFormat: String,
+        val isUnknownFallback: Boolean = false
     )
 
     private lateinit var shortcut: ShortcutItem
@@ -74,23 +76,20 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var videoHeight = 0
     private var aspectMode = AspectMode.ORIGINAL
 
-    // 音轨与头部元数据
     @Volatile
     private var headerInfo: MediaHeaderInfo = MediaHeaderInfo()
     private val audioTracks = mutableListOf<AudioTrackOption>()
     private var selectedAudioMpIndex: Int = -1
+    private var rawTrackSummary: String = ""
 
-    // 底部胶囊焦点模式（按 下键 / 菜单键 激活，彻底避免与左右快进键冲突）
     private var capsuleMode = false
 
-    // 长按左右键加速预览状态
     private var isSeekPreviewing = false
     private var seekBasePosMs = 0
     private var seekAccumDeltaMs = 0
     private var seekHoldStartMs = 0L
     private var seekLastStepTickMs = 0L
 
-    // 自动连播倒计时
     private var autoNextRemainingSec = 0
     private var autoNextActive = false
 
@@ -152,7 +151,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     seekBar.secondaryProgress = bufMs.coerceIn(pos, dur)
                 }
 
-                // 每 10 秒静默保存一次播放进度
                 val now = System.currentTimeMillis()
                 if (mp.isPlaying && now - lastProgressSaveMs >= 10_000) {
                     saveCurrentProgress(pos.toLong(), dur.toLong())
@@ -190,7 +188,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         shortcut = resolved
 
-        // 解析同目录播放列表
         val plJson = intent.getStringExtra("playlist_json")
         if (!plJson.isNullOrBlank()) {
             try {
@@ -227,7 +224,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         rootLayout.addView(surfaceView)
 
-        // 顶部状态条（上键开关：编码/分辨率 | 当前音轨 | SMB网速 | 缓存档位与余量）
         topTelemetryBar = TextView(this).apply {
             text = "正在准备播放..."
             textSize = 13f
@@ -248,7 +244,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         rootLayout.addView(topTelemetryBar)
 
-        // 顶部轻量提示横幅（缓存升档 / 自动续播 / 自动连播倒计时）
         alertBanner = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.WHITE)
@@ -270,7 +265,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         rootLayout.addView(alertBanner)
 
-        // 画面中央：长按左右键快进/快退预览大字浮层
         seekPreviewBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -309,7 +303,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         seekPreviewBox.addView(seekPreviewHint)
         rootLayout.addView(seekPreviewBox)
 
-        // 底部自绘控制栏
         hudLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#CC0F1115"))
@@ -380,7 +373,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         seekRow.addView(totalTimeText)
         hudLayout.addView(seekRow)
 
-        // 底部功能胶囊栏（按 下键/菜单键 聚焦操作）
         capsuleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
@@ -461,11 +453,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         headerInfo = MediaHeaderInfo()
         audioTracks.clear()
         selectedAudioMpIndex = -1
+        rawTrackSummary = ""
         titleText.text = fileName
         audioBtn.text = "音轨：探测中"
         episodeBtn.text = "选集 (${playlistIndex + 1}/${playlist.size})"
 
-        // 后台非阻塞解析 MKV/MP4 文件头，获取真实音轨名称与编码
         val parsePath = filePath
         val parseName = fileName
         Thread {
@@ -568,7 +560,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 refreshAudioTracks()
                 player.start()
 
-                // 自动断点续播
                 val saved = AppStore.getProgress(this, AppStore.videoKeyOf(shortcut, filePath))
                 if (saved != null && saved.positionMs > 5_000L && dur > 20_000 && saved.positionMs < dur - 15_000L) {
                     seekToPos(saved.positionMs.toInt())
@@ -581,7 +572,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
 
             mp.setOnCompletionListener {
-                // 播完清零断点记录，避免下次再卡在片尾
                 val dur = mp.duration.coerceAtLeast(0).toLong()
                 saveCurrentProgress(0L, dur)
                 if (playlistIndex + 1 < playlist.size) {
@@ -608,7 +598,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    // ==================== 音轨识别与切换 ====================
+    // ==================== 音轨识别（含 UNKNOWN 兜底与内核诊断） ====================
 
     private fun refreshAudioTracks() {
         val mp = mediaPlayer ?: return
@@ -619,43 +609,108 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             emptyArray()
         }
 
-        val audioMpIndices = mutableListOf<Int>()
+        val parsedAudios = headerInfo.audioTracks
+        val audioMpCandidates = mutableListOf<Pair<Int, Boolean>>() // (mpIndex, isUnknownFallback)
+        val unknownCandidates = mutableListOf<Int>()
+        val diagParts = mutableListOf<String>()
+
         for (i in tracks.indices) {
-            if (tracks[i].trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
-                audioMpIndices.add(i)
+            val t = tracks[i]
+            val mime = try {
+                t.format?.getString(MediaFormat.KEY_MIME) ?: ""
+            } catch (_: Exception) {
+                ""
+            }
+            val typeTag = when (t.trackType) {
+                MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_VIDEO -> "VID"
+                MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO -> "AUD"
+                MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT -> "TXT"
+                MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE -> "SUB"
+                else -> "UNK(${t.trackType})"
+            }
+            diagParts.add("#$i:$typeTag" + if (mime.isNotBlank()) "($mime)" else "")
+
+            val isStandardAudio = t.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO ||
+                mime.startsWith("audio/", ignoreCase = true)
+            if (isStandardAudio) {
+                audioMpCandidates.add(i to (t.trackType != MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO))
+            } else if (t.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_UNKNOWN &&
+                !mime.startsWith("video/", ignoreCase = true) &&
+                !mime.startsWith("text/", ignoreCase = true) &&
+                !mime.contains("sub", ignoreCase = true)
+            ) {
+                unknownCandidates.add(i)
             }
         }
 
-        selectedAudioMpIndex = try {
-            mp.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO)
-        } catch (_: Exception) {
-            audioMpIndices.firstOrNull() ?: -1
+        // 若文件头解析出的音轨数多于标准 AUDIO 轨，把内核标为 UNKNOWN 的音轨也捞回来尝试切换
+        if (parsedAudios.size > audioMpCandidates.size && unknownCandidates.isNotEmpty()) {
+            val need = parsedAudios.size - audioMpCandidates.size
+            unknownCandidates.take(need).forEach { idx ->
+                audioMpCandidates.add(idx to true)
+            }
         }
 
-        val parsedAudios = headerInfo.audioTracks
-        audioMpIndices.forEachIndexed { ordinal, mpIdx ->
+        rawTrackSummary = "内核上报(${tracks.size}): ${diagParts.joinToString(" ")} | 文件头音轨: ${parsedAudios.size}条"
+
+        val validIndices = audioMpCandidates.map { it.first }
+        val sysSelected = try {
+            mp.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO)
+        } catch (_: Exception) {
+            -1
+        }
+        if (sysSelected >= 0 && sysSelected in validIndices) {
+            selectedAudioMpIndex = sysSelected
+        } else if (selectedAudioMpIndex !in validIndices) {
+            selectedAudioMpIndex = validIndices.firstOrNull() ?: -1
+        }
+
+        val totalSlots = maxOf(audioMpCandidates.size, parsedAudios.size)
+        for (ordinal in 0 until totalSlots) {
+            val cand = audioMpCandidates.getOrNull(ordinal)
+            val mpIdx = cand?.first ?: -1
+            val isFallback = cand?.second ?: false
             val parsed = parsedAudios.getOrNull(ordinal)
-            val label: String
+
+            val baseLabel: String
             val shortFmt: String
             if (parsed != null) {
-                label = parsed.displayLabel(ordinal + 1)
+                baseLabel = parsed.displayLabel(ordinal + 1)
                 shortFmt = listOf(parsed.codec, MediaHeaderParser.friendlyChannels(parsed.channels))
                     .filter { it.isNotBlank() }
                     .joinToString(" ")
-                    .ifBlank { label }
+                    .ifBlank { baseLabel }
             } else {
-                val sysLang = try { tracks[mpIdx].language } catch (_: Exception) { "" }
+                val sysLang = if (mpIdx >= 0) {
+                    try { tracks[mpIdx].language } catch (_: Exception) { "" }
+                } else ""
                 val friendly = MediaHeaderParser.friendlyLanguage(sysLang)
-                label = if (friendly.isNotBlank()) "音轨 ${ordinal + 1} · $friendly" else "音轨 ${ordinal + 1}"
-                shortFmt = label
+                baseLabel = if (friendly.isNotBlank()) "音轨 ${ordinal + 1} · $friendly" else "音轨 ${ordinal + 1}"
+                shortFmt = baseLabel
             }
-            audioTracks.add(AudioTrackOption(mpIdx, label, shortFmt))
+
+            val finalLabel = when {
+                mpIdx < 0 -> "$baseLabel [当前内核未暴露]"
+                isFallback -> "$baseLabel [兼容轨]"
+                else -> baseLabel
+            }
+            audioTracks.add(AudioTrackOption(mpIdx, finalLabel, shortFmt, isFallback))
         }
 
-        val currentOpt = audioTracks.firstOrNull { it.mediaPlayerIndex == selectedAudioMpIndex }
+        val currentOpt = audioTracks.firstOrNull { it.mediaPlayerIndex == selectedAudioMpIndex && it.mediaPlayerIndex >= 0 }
             ?: audioTracks.firstOrNull()
+        val selectableCount = audioTracks.count { it.mediaPlayerIndex >= 0 }
+        val totalCount = audioTracks.size
+        val curOrder = audioTracks.indexOfFirst { it.mediaPlayerIndex == selectedAudioMpIndex && it.mediaPlayerIndex >= 0 }
+
+        val badge = when {
+            totalCount == 0 -> ""
+            selectableCount == totalCount -> "(${(curOrder.coerceAtLeast(0)) + 1}/$totalCount)"
+            else -> "(可选$selectableCount/共$totalCount)"
+        }
+
         audioBtn.text = if (currentOpt != null) {
-            "音轨 (${audioTracks.size})：${currentOpt.shortFormat}"
+            "音轨 $badge：${currentOpt.shortFormat}"
         } else {
             "音轨：默认"
         }
@@ -665,26 +720,45 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun showAudioTrackDialog() {
         refreshAudioTracks()
         if (audioTracks.isEmpty()) {
-            Toast.makeText(this, "当前视频仅检测到默认音轨", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "当前视频仅检测到默认音轨 ($rawTrackSummary)", Toast.LENGTH_LONG).show()
             return
         }
-        val labels = audioTracks.map { opt ->
-            val mark = if (opt.mediaPlayerIndex == selectedAudioMpIndex) "✓ " else "   "
-            mark + opt.label
-        }.toTypedArray()
+
+        val items = mutableListOf<String>()
+        audioTracks.forEach { opt ->
+            val mark = when {
+                opt.mediaPlayerIndex < 0 -> "× "
+                opt.mediaPlayerIndex == selectedAudioMpIndex -> "✓ "
+                else -> "   "
+            }
+            items.add(mark + opt.label)
+        }
+        // 底部附带内核原始轨道诊断行，便于区分模拟器限制与真机表现
+        items.add("ℹ $rawTrackSummary")
 
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("选择音轨（切换后保持音频直通）")
-            .setItems(labels) { _, which ->
+            .setItems(items.toTypedArray()) { _, which ->
+                if (which >= audioTracks.size) {
+                    Toast.makeText(this, rawTrackSummary, Toast.LENGTH_LONG).show()
+                    return@setItems
+                }
                 val chosen = audioTracks[which]
+                if (chosen.mediaPlayerIndex < 0) {
+                    Toast.makeText(
+                        this,
+                        "文件包含此音轨，但当前设备/模拟器的系统 MediaPlayer 未暴露它，请在小米电视真机上实测。",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setItems
+                }
                 try {
                     mediaPlayer?.selectTrack(chosen.mediaPlayerIndex)
                     selectedAudioMpIndex = chosen.mediaPlayerIndex
-                    audioBtn.text = "音轨 (${audioTracks.size})：${chosen.shortFormat}"
+                    refreshAudioTracks()
                     showAlertBanner("已切换音轨：${chosen.label}")
-                    updateTelemetryText()
                 } catch (e: Exception) {
-                    Toast.makeText(this, "系统内核不支持切换该音轨：${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "系统内核拒绝切换该音轨：${e.message}", Toast.LENGTH_LONG).show()
                 }
                 exitCapsuleMode()
             }
@@ -790,7 +864,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // ==================== 遥控器按键 + 长按加速预览快进/快退 ====================
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        // 自动连播倒计时期间拦截确定/返回
         if (autoNextActive) {
             if (keyCode == KeyEvent.KEYCODE_BACK) {
                 cancelAutoNext()
@@ -803,7 +876,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }
 
-        // 胶囊菜单模式：上下/返回退出菜单，左右/确定交给原生按钮焦点处理
         if (capsuleMode) {
             if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_MENU) {
                 exitCapsuleMode()
@@ -882,7 +954,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             seekLastStepTickMs = 0L
         }
 
-        // 长按节流：避免高回报率遥控器一秒狂跳几十分钟
         if (repeatCount > 0 && now - seekLastStepTickMs < 150) {
             return
         }
@@ -890,15 +961,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         val heldMs = now - seekHoldStartMs
         val stepMs = when {
-            heldMs >= 3000L -> 60_000  // 3 秒以上：60 秒/步
-            heldMs >= 1200L -> 30_000  // 1.2~3 秒：30 秒/步
-            else -> 10_000             // 初始/短按：10 秒/步
+            heldMs >= 3000L -> 60_000
+            heldMs >= 1200L -> 30_000
+            else -> 10_000
         }
 
         val proposedTarget = (seekBasePosMs + seekAccumDeltaMs + direction * stepMs).coerceIn(0, dur)
         seekAccumDeltaMs = proposedTarget - seekBasePosMs
 
-        // 更新居中大字预览与进度条位置（不立刻调用 seekTo）
         val absDelta = kotlin.math.abs(seekAccumDeltaMs)
         val signLabel = if (seekAccumDeltaMs >= 0) "快进 +" else "快退 -"
         seekPreviewDelta.text = "$signLabel${MediaFormats.formatDuration(absDelta.toLong())}"
@@ -962,8 +1032,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         currentTimeText.text = MediaFormats.formatDuration(targetMs.toLong())
     }
 
-    // ==================== 顶部状态条与进度保存 ====================
-
     private fun updateTelemetryText() {
         if (topTelemetryBar.visibility != View.VISIBLE) return
         val w = if (videoWidth > 0) videoWidth else headerInfo.width
@@ -971,7 +1039,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val resPart = if (w > 0 && h > 0) "${w}×${h}" else "探测中"
         val vCodec = headerInfo.videoCodec.ifBlank { "硬解" }
 
-        val audioLabel = audioTracks.firstOrNull { it.mediaPlayerIndex == selectedAudioMpIndex }?.label
+        val audioLabel = audioTracks.firstOrNull { it.mediaPlayerIndex == selectedAudioMpIndex && it.mediaPlayerIndex >= 0 }?.label
             ?: audioTracks.firstOrNull()?.label
             ?: "系统直通"
 
