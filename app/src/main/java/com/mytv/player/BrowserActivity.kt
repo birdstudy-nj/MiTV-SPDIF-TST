@@ -4,17 +4,20 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -27,27 +30,38 @@ class BrowserActivity : Activity() {
 
     private lateinit var pathText: TextView
     private lateinit var statusText: TextView
-    private lateinit var sortBtn: Button
     private lateinit var listView: ListView
     private lateinit var detailTitle: TextView
     private lateinit var detailMeta: TextView
 
     private val pathStack = mutableListOf<String>()
     private var currentPath: String = ""
-    private var sortByTime: Boolean = false
+    private var progressMap: Map<String, PlaybackRecord> = emptyMap()
 
-    private val displayedEntries = mutableListOf<MediaEntry?>() // null 代表“返回上一级”
+    private val displayedEntries = mutableListOf<MediaEntry?>()
+    private val currentVideos = mutableListOf<MediaEntry>()
     private val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val id = intent.getStringExtra("shortcut_id")
-        val found = if (id != null) AppStore.findShortcut(this, id) else null
-        if (found == null) {
+        val jsonStr = intent.getStringExtra("shortcut_json")
+
+        val resolved = when {
+            !id.isNullOrBlank() -> AppStore.findShortcut(this, id)
+            !jsonStr.isNullOrBlank() -> try {
+                ShortcutItem.fromJson(JSONObject(jsonStr))
+            } catch (_: Exception) {
+                null
+            }
+            else -> null
+        }
+
+        if (resolved == null) {
             finish()
             return
         }
-        shortcut = found
+        shortcut = resolved
         mediaSource = when (shortcut.type) {
             SourceType.LOCAL -> LocalMediaSource()
             SourceType.SMB -> SmbMediaSource(shortcut)
@@ -58,14 +72,28 @@ class BrowserActivity : Activity() {
         loadDirectory(currentPath)
     }
 
+    override fun onResume() {
+        super.onResume()
+        progressMap = AppStore.getProgressMap(this)
+        (listView.adapter as? ArrayAdapter<*>)?.notifyDataSetChanged()
+        val sel = listView.selectedItemPosition
+        if (sel in displayedEntries.indices) {
+            updateRightPane(displayedEntries[sel])
+        }
+    }
+
     private fun setupUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(UiKit.BG_ROOT)
-            setPadding(UiKit.dp(this@BrowserActivity, 28), UiKit.dp(this@BrowserActivity, 20), UiKit.dp(this@BrowserActivity, 28), UiKit.dp(this@BrowserActivity, 18))
+            setPadding(
+                UiKit.dp(this@BrowserActivity, 28),
+                UiKit.dp(this@BrowserActivity, 20),
+                UiKit.dp(this@BrowserActivity, 28),
+                UiKit.dp(this@BrowserActivity, 18)
+            )
         }
 
-        // 顶部工具条
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -85,24 +113,13 @@ class BrowserActivity : Activity() {
             textSize = 13f
             setTextColor(UiKit.TEXT_SECONDARY)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
         }
         leftTitle.addView(pathText)
         topBar.addView(leftTitle)
 
-        sortBtn = UiKit.tvButton(this, "排序：名称") {
-            sortByTime = !sortByTime
-            sortBtn.text = if (sortByTime) "排序：修改时间" else "排序：名称"
-            loadDirectory(currentPath)
-        }
-        topBar.addView(sortBtn)
-
-        val pinBtn = UiKit.tvButton(this, "钉到首页", normalColor = Color.parseColor("#1D3557")) {
+        val pinBtn = UiKit.tvButton(this, "保存并钉到首页", normalColor = Color.parseColor("#1D3557")) {
             pinCurrentFolderToHome()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = UiKit.dp(this@BrowserActivity, 10) }
         }
         topBar.addView(pinBtn)
         root.addView(topBar)
@@ -115,7 +132,6 @@ class BrowserActivity : Activity() {
         }
         root.addView(statusText)
 
-        // 双栏内容区：左 65% 文件列表，右 35% 详情信息
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -142,7 +158,12 @@ class BrowserActivity : Activity() {
         val rightPane = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = UiKit.roundedBg(this@BrowserActivity, UiKit.BG_CARD, 10, UiKit.BORDER_NORMAL, 1)
-            setPadding(UiKit.dp(this@BrowserActivity, 18), UiKit.dp(this@BrowserActivity, 18), UiKit.dp(this@BrowserActivity, 18), UiKit.dp(this@BrowserActivity, 18))
+            setPadding(
+                UiKit.dp(this@BrowserActivity, 18),
+                UiKit.dp(this@BrowserActivity, 18),
+                UiKit.dp(this@BrowserActivity, 18),
+                UiKit.dp(this@BrowserActivity, 18)
+            )
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.35f)
         }
 
@@ -153,7 +174,7 @@ class BrowserActivity : Activity() {
             setPadding(0, 0, 0, UiKit.dp(this@BrowserActivity, 12))
         }
         detailMeta = TextView(this).apply {
-            text = "使用遥控器上下键浏览文件，确定键打开文件夹或直接播放。"
+            text = "遥控器上下键浏览，确定键进入文件夹或直接播放。"
             textSize = 14f
             setLineSpacing(UiKit.dp(this@BrowserActivity, 5).toFloat(), 1f)
             setTextColor(UiKit.TEXT_SECONDARY)
@@ -171,26 +192,25 @@ class BrowserActivity : Activity() {
         pathText.text = formatBreadcrumb(path)
         statusText.setTextColor(UiKit.ACCENT_ORANGE)
         statusText.text = "正在读取目录..."
+        progressMap = AppStore.getProgressMap(this)
 
         Thread {
             try {
                 val raw = mediaSource.listDirectory(path)
-                val dirs = raw.filter { it.isDirectory }.sortedWith(
-                    if (sortByTime) compareByDescending<MediaEntry> { it.lastModified }
-                    else compareBy(NaturalOrderComparator) { it.name }
-                )
-                val files = raw.filter { !it.isDirectory }.sortedWith(
-                    if (sortByTime) compareByDescending<MediaEntry> { it.lastModified }
-                    else compareBy(NaturalOrderComparator) { it.name }
-                )
+                val dirs = raw.filter { it.isDirectory }
+                    .sortedWith(compareBy(NaturalOrderComparator) { it.name })
+                val files = raw.filter { !it.isDirectory }
+                    .sortedWith(compareBy(NaturalOrderComparator) { it.name })
 
                 runOnUiThread {
                     displayedEntries.clear()
+                    currentVideos.clear()
                     if (pathStack.isNotEmpty()) {
-                        displayedEntries.add(null) // 返回上一级
+                        displayedEntries.add(null)
                     }
                     displayedEntries.addAll(dirs)
                     displayedEntries.addAll(files)
+                    currentVideos.addAll(files)
 
                     statusText.setTextColor(UiKit.TEXT_SECONDARY)
                     statusText.text = "共 ${dirs.size} 个文件夹，${files.size} 个视频"
@@ -209,15 +229,25 @@ class BrowserActivity : Activity() {
         listView.adapter = object : ArrayAdapter<MediaEntry?>(this, 0, displayedEntries) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val entry = getItem(position)
+                val outer = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(
+                        UiKit.dp(context, 14),
+                        UiKit.dp(context, 11),
+                        UiKit.dp(context, 14),
+                        UiKit.dp(context, 11)
+                    )
+                }
+
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(UiKit.dp(context, 14), UiKit.dp(context, 12), UiKit.dp(context, 14), UiKit.dp(context, 12))
                 }
 
                 val nameTv = TextView(context).apply {
                     textSize = 17f
                     maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
                     setTextColor(if (entry == null || entry.isDirectory) UiKit.TEXT_PRIMARY else Color.parseColor("#E3F2FD"))
                     text = when {
                         entry == null -> "↩  返回上一级"
@@ -249,8 +279,26 @@ class BrowserActivity : Activity() {
                         setTextColor(UiKit.TEXT_MUTED)
                     })
                 }
+                outer.addView(row)
 
-                return row
+                // 已观看进度细条
+                if (entry != null && !entry.isDirectory) {
+                    val rec = progressMap[AppStore.videoKeyOf(shortcut, entry.path)]
+                    if (rec != null && rec.positionMs > 3000L && rec.durationMs > 0L) {
+                        val bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                            max = 100
+                            progress = rec.progressPercent()
+                            progressDrawable = UiKit.createThreeColorSeekDrawable(context)
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                UiKit.dp(context, 3)
+                            ).apply { topMargin = UiKit.dp(context, 6) }
+                        }
+                        outer.addView(bar)
+                    }
+                }
+
+                return outer
             }
         }
         if (displayedEntries.isNotEmpty()) {
@@ -269,14 +317,28 @@ class BrowserActivity : Activity() {
             pathStack.add(currentPath)
             loadDirectory(entry.path)
         } else {
-            val intent = Intent(this, PlayerActivity::class.java).apply {
-                putExtra("shortcut_id", shortcut.id)
-                putExtra("file_path", entry.path)
-                putExtra("file_name", entry.name)
-                putExtra("file_size", entry.size)
-            }
-            startActivity(intent)
+            launchPlayer(entry)
         }
+    }
+
+    private fun launchPlayer(entry: MediaEntry) {
+        val idxInVideos = currentVideos.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
+        // 控制 Intent 体积，最多携带当前文件前后共 200 集用于选集与自动连播
+        val start = (idxInVideos - 50).coerceAtLeast(0)
+        val end = (start + 200).coerceAtMost(currentVideos.size)
+        val slice = currentVideos.subList(start, end)
+        val playlistArr = JSONArray()
+        slice.forEach { v -> playlistArr.put(PlaylistItem(v.name, v.path, v.size).toJson()) }
+
+        val intent = Intent(this, PlayerActivity::class.java).apply {
+            putExtra("shortcut_json", shortcut.toJson().toString())
+            putExtra("file_path", entry.path)
+            putExtra("file_name", entry.name)
+            putExtra("file_size", entry.size)
+            putExtra("playlist_json", playlistArr.toString())
+            putExtra("playlist_index", idxInVideos - start)
+        }
+        startActivity(intent)
     }
 
     private fun updateRightPane(entry: MediaEntry?) {
@@ -291,6 +353,14 @@ class BrowserActivity : Activity() {
         if (!entry.isDirectory) {
             sb.append("大小：").append(MediaFormats.formatSize(entry.size)).append("\n")
             sb.append("外挂字幕：").append(if (entry.hasSubtitle) "同目录检测到外挂字幕" else "无").append("\n")
+            val rec = progressMap[AppStore.videoKeyOf(shortcut, entry.path)]
+            if (rec != null && rec.positionMs > 3000L && rec.durationMs > 0L) {
+                sb.append("上次观看到：")
+                    .append(MediaFormats.formatDuration(rec.positionMs))
+                    .append(" / ")
+                    .append(MediaFormats.formatDuration(rec.durationMs))
+                    .append(" (${rec.progressPercent()}%)\n")
+            }
         }
         if (entry.lastModified > 0) {
             sb.append("修改时间：").append(dateFmt.format(Date(entry.lastModified))).append("\n")
@@ -298,7 +368,7 @@ class BrowserActivity : Activity() {
         sb.append("来源：").append(if (shortcut.type == SourceType.SMB) "SMB 网络共享" else "本地 / U 盘").append("\n")
         sb.append("路径：").append(entry.path).append("\n\n")
         if (!entry.isDirectory) {
-            sb.append("按确定键使用电视系统原生内核播放（音频直通）。")
+            sb.append("按确定键播放（支持断点续播、音轨切换与自动连播下一集）。")
         }
         detailMeta.text = sb.toString()
     }
@@ -308,7 +378,7 @@ class BrowserActivity : Activity() {
             SourceType.LOCAL -> File(currentPath).name.ifBlank { shortcut.name }
             SourceType.SMB -> {
                 val tail = currentPath.trim('/').substringAfterLast('/')
-                if (tail.isNotBlank()) tail else shortcut.name
+                if (tail.isNotBlank()) tail else shortcut.host.ifBlank { shortcut.name }
             }
         }
         val newShortcut = shortcut.copy(
@@ -317,7 +387,7 @@ class BrowserActivity : Activity() {
             path = currentPath
         )
         AppStore.addOrUpdateShortcut(this, newShortcut)
-        Toast.makeText(this, "已将「$pinnedName」钉到首页！", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "已保存并将「$pinnedName」钉到首页！", Toast.LENGTH_LONG).show()
     }
 
     private fun formatBreadcrumb(path: String): String {
