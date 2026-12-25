@@ -11,6 +11,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
@@ -226,6 +227,11 @@ class BrowserActivity : Activity() {
     }
 
     private fun bindList() {
+        val folderIcon = UiKit.createFolderIcon(this, 22)
+        val videoIcon = UiKit.createVideoIcon(this, 22)
+        val backIcon = UiKit.createBackIcon(this, 22)
+        val iconPx = UiKit.dp(this, 22)
+
         listView.adapter = object : ArrayAdapter<MediaEntry?>(this, 0, displayedEntries) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val entry = getItem(position)
@@ -244,16 +250,27 @@ class BrowserActivity : Activity() {
                     gravity = Gravity.CENTER_VERTICAL
                 }
 
+                val iconView = ImageView(context).apply {
+                    setImageDrawable(
+                        when {
+                            entry == null -> backIcon
+                            entry.isDirectory -> folderIcon
+                            else -> videoIcon
+                        }
+                    )
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply {
+                        rightMargin = UiKit.dp(context, 12)
+                    }
+                }
+                row.addView(iconView)
+
                 val nameTv = TextView(context).apply {
                     textSize = 17f
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     setTextColor(if (entry == null || entry.isDirectory) UiKit.TEXT_PRIMARY else Color.parseColor("#E3F2FD"))
-                    text = when {
-                        entry == null -> "↩  返回上一级"
-                        entry.isDirectory -> "📁  ${entry.name}"
-                        else -> "▶  ${entry.name}"
-                    }
+                    text = entry?.name ?: "返回上一级"
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
                 row.addView(nameTv)
@@ -281,7 +298,6 @@ class BrowserActivity : Activity() {
                 }
                 outer.addView(row)
 
-                // 已观看进度细条
                 if (entry != null && !entry.isDirectory) {
                     val rec = progressMap[AppStore.videoKeyOf(shortcut, entry.path)]
                     if (rec != null && rec.positionMs > 3000L && rec.durationMs > 0L) {
@@ -323,7 +339,6 @@ class BrowserActivity : Activity() {
 
     private fun launchPlayer(entry: MediaEntry) {
         val idxInVideos = currentVideos.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
-        // 控制 Intent 体积，最多携带当前文件前后共 200 集用于选集与自动连播
         val start = (idxInVideos - 50).coerceAtLeast(0)
         val end = (start + 200).coerceAtMost(currentVideos.size)
         val slice = currentVideos.subList(start, end)
@@ -368,7 +383,7 @@ class BrowserActivity : Activity() {
         sb.append("来源：").append(if (shortcut.type == SourceType.SMB) "SMB 网络共享" else "本地 / U 盘").append("\n")
         sb.append("路径：").append(entry.path).append("\n\n")
         if (!entry.isDirectory) {
-            sb.append("按确定键播放（支持断点续播、音轨切换与自动连播下一集）。")
+            sb.append("按确定键播放（支持自绘字幕同步、音轨切换与自动连播下一集）。")
         }
         detailMeta.text = sb.toString()
     }
