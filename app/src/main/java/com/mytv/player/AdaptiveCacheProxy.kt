@@ -125,21 +125,12 @@ object AdaptiveCacheProxy {
                 return
             }
 
-            val mime = MediaFormats.mimeType(session.fileName)
-
-            // 未知长度流式兼容模式（当老旧 FTP 服务端不返回 >2GB 文件大小时启用）
-            if (session.isUnknownLength) {
-                val respHeader = "HTTP/1.1 200 OK\r\n" +
-                    "Content-Type: $mime\r\n" +
-                    "Connection: close\r\n\r\n"
-                output.write(respHeader.toByteArray(Charsets.US_ASCII))
-                output.flush()
-                if (method == "HEAD") return
-                session.streamSequentially(output)
+            val total = session.totalLength
+            if (total <= 0L) {
+                writeSimpleResponse(output, "500 Internal Server Error", "Invalid media length")
                 return
             }
 
-            val total = session.totalLength
             var rangeStart = 0L
             var rangeEnd = total - 1
             var isRangeRequest = false
@@ -165,6 +156,7 @@ object AdaptiveCacheProxy {
             }
 
             val contentLen = (rangeEnd - rangeStart + 1).coerceAtLeast(0L)
+            val mime = MediaFormats.mimeType(session.fileName)
             val respHeader = StringBuilder()
             if (isRangeRequest) {
                 respHeader.append("HTTP/1.1 206 Partial Content\r\n")
@@ -234,13 +226,11 @@ object AdaptiveCacheProxy {
         initialSniffer: MkvLiveSubtitleSniffer?,
         private val onAlert: (String) -> Unit
     ) {
-        val isUnknownLength: Boolean = totalLength <= 0L
-
         private val lock = Object()
         private val diskLock = Any()
         private val closed = AtomicBoolean(false)
 
-        private val totalChunks: Long = if (totalLength > 0L) (totalLength + CHUNK_SIZE - 1) / CHUNK_SIZE else 0L
+        private val totalChunks: Long = (totalLength + CHUNK_SIZE - 1) / CHUNK_SIZE
 
         @Volatile private var sniffer: MkvLiveSubtitleSniffer? = initialSniffer
         private val snifferExecutor = Executors.newSingleThreadExecutor { r ->
@@ -277,7 +267,7 @@ object AdaptiveCacheProxy {
 
         fun setSniffer(newSniffer: MkvLiveSubtitleSniffer?, replayCached: Boolean) {
             sniffer = newSniffer
-            if (!isUnknownLength && newSniffer != null && newSniffer.hasTargetTracks() && replayCached && !closed.get()) {
+            if (newSniffer != null && newSniffer.hasTargetTracks() && replayCached && !closed.get()) {
                 snifferExecutor.execute { replayCachedChunks(newSniffer) }
             }
         }
@@ -341,41 +331,8 @@ object AdaptiveCacheProxy {
             }
         }
 
-        fun streamSequentially(output: OutputStream) {
-            var stream: RandomAccessStream? = null
-            try {
-                stream = source.openRandomAccess(filePath)
-                val buf = ByteArray(64 * 1024)
-                var offset = 0L
-                while (!closed.get()) {
-                    val n = stream.read(buf, 0, buf.size)
-                    if (n <= 0) break
-                    output.write(buf, 0, n)
-                    recordSpeed(n)
-                    val s = sniffer
-                    if (s != null && s.hasTargetTracks()) {
-                        val copy = buf.copyOf(n)
-                        val curOff = offset
-                        snifferExecutor.execute {
-                            if (!closed.get() && sniffer === s) {
-                                try { s.onChunk(curOff, copy) } catch (_: Exception) {}
-                            }
-                        }
-                    }
-                    offset += n
-                }
-                output.flush()
-            } catch (e: Exception) {
-                if (!closed.get()) {
-                    emitAlert("远程视频拉流失败：${e.message ?: e.javaClass.simpleName}")
-                }
-            } finally {
-                try { stream?.close() } catch (_: Exception) {}
-            }
-        }
-
         fun isTailProbe(start: Long, length: Long): Boolean {
-            if (isUnknownLength || totalLength < 16L * 1024 * 1024) return false
+            if (totalLength < 16L * 1024 * 1024) return false
             val nearEnd = start >= totalLength - 4L * 1024 * 1024
             val farAhead = start > lastReadOffset + 12L * 1024 * 1024
             return nearEnd && farAhead && length <= 4L * 1024 * 1024
@@ -425,7 +382,6 @@ object AdaptiveCacheProxy {
         }
 
         fun startPrefetch() {
-            if (isUnknownLength) return
             Thread({ prefetchLoop() }, "ShellPrefetch").start()
         }
 
@@ -655,7 +611,6 @@ object AdaptiveCacheProxy {
         }
 
         fun triggerStallUpgrade(reason: String) {
-            if (isUnknownLength) return
             synchronized(lock) {
                 val now = System.currentTimeMillis()
                 if (now - lastUpgradeTimeMs < 15_000) return
@@ -748,18 +703,6 @@ object AdaptiveCacheProxy {
         }
 
         fun snapshotStats(): CacheStats {
-            if (isUnknownLength) {
-                return CacheStats(
-                    tier = 1,
-                    tierLabel = "流式直通",
-                    bufferedBytes = 0L,
-                    maxBytes = 0L,
-                    speedBytesPerSec = speedBytesPerSec,
-                    bufferedPosition = 0L,
-                    totalLength = 0L,
-                    alertMessage = lastAlert
-                )
-            }
             return synchronized(lock) {
                 var forwardChunks = 0L
                 var c = readChunkCursor
