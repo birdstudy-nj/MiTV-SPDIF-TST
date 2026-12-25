@@ -16,7 +16,7 @@ import java.util.zip.Inflater
 data class SubtitleSpan(
     val text: String,
     val colorOverride: Int? = null,
-    val relativeScale: Float = 1.0f // 相对基准字号的比例，还原 ASS 中文大/英文小
+    val relativeScale: Float = 1.0f
 )
 
 data class SubtitleLine(
@@ -50,7 +50,6 @@ data class SubtitleTrackOption(
 object SmartCharsetDecoder {
     fun decode(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
-        // 1. BOM 探测
         if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
             return String(bytes, 3, bytes.size - 3, StandardCharsets.UTF_8)
         }
@@ -60,7 +59,6 @@ object SmartCharsetDecoder {
         if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
             return String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16BE)
         }
-        // 2. 严格 UTF-8 校验
         try {
             val decoder = StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
@@ -68,7 +66,6 @@ object SmartCharsetDecoder {
             return decoder.decode(ByteBuffer.wrap(bytes)).toString()
         } catch (_: CharacterCodingException) {
         }
-        // 3. 回退 GB18030 / GBK（兼容老字幕组中文字幕）
         for (csName in listOf("GB18030", "GBK", "Big5")) {
             if (Charset.isSupported(csName)) {
                 return String(bytes, Charset.forName(csName))
@@ -86,7 +83,8 @@ object SrtParser {
     )
     private val FONT_COLOR_REGEX = Regex("""<font[^>]*color\s*=\s*["']?#?([0-9a-fA-F]{6})["']?[^>]*>""", RegexOption.IGNORE_CASE)
     private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
-    private val BRACE_TAG_REGEX = Regex("""\{[^}]*}""")
+    // Android ICU 正则要求 } 必须转义为 \}，否则直接触发 PatternSyntaxException 崩溃
+    private val BRACE_TAG_REGEX = Regex("""\{[^\}]*\}""")
 
     fun parse(rawText: String): List<SubtitleCue> {
         val text = rawText.replace("\r\n", "\n").replace("\r", "\n")
@@ -151,7 +149,7 @@ object SrtParser {
     }
 }
 
-// ==================== 轻量 ASS / SSA 解析器（保留字号与颜色差异） ====================
+// ==================== 轻量 ASS / SSA 解析器 ====================
 
 data class AssStyleDef(
     val name: String,
@@ -169,12 +167,14 @@ data class AssStyleSheet(
 
 object AssParser {
     private val ASS_TIME_REGEX = Regex("""(\d+):(\d{2}):(\d{2})[.:](\d{2,3})""")
-    private val TAG_BLOCK_REGEX = Regex("""\{([^}]*)}""")
+    // Android ICU 正则要求 } 必须转义为 \}
+    private val TAG_BLOCK_REGEX = Regex("""\{([^\}]*)\}""")
     private val FS_TAG_REGEX = Regex("""\\fs(\d+(?:\.\d+)?)""")
     private val COLOR_TAG_REGEX = Regex("""\\(?:1?c)&?H?([0-9a-fA-F]{6,8})&?""")
     private val ALIGN_TAG_REGEX = Regex("""\\an(\d)""")
     private val DRAW_TAG_REGEX = Regex("""\\p[1-9]""")
     private val POS_TAG_REGEX = Regex("""\\(?:pos|move)\(""")
+    private val RESET_TAG_REGEX = Regex("""\\r([^\\]*)""")
 
     fun parseHeader(headerText: String): AssStyleSheet {
         val lines = headerText.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -223,7 +223,6 @@ object AssParser {
             }
         }
 
-        // 以默认样式或最大常见对白样式作为基准字号，从而精准映射相对缩放（中大英小）
         val defaultStyle = styles["default"] ?: styles["chs"] ?: styles["cn"] ?: styles.values.maxByOrNull { it.fontSize }
         val baseSize = (defaultStyle?.fontSize ?: if (playResY > 0f) playResY * 0.055f else 40f).coerceAtLeast(12f)
         return AssStyleSheet(
@@ -265,9 +264,6 @@ object AssParser {
         return cues.sortedBy { it.startMs }
     }
 
-    /**
-     * 解析 MKV 内嵌 ASS/SSA Block（格式：ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text）
-     */
     fun parseMkvBlock(payload: String, startMs: Long, endMs: Long, sheet: AssStyleSheet): SubtitleCue? {
         val trimmed = payload.trim()
         if (trimmed.isEmpty()) return null
@@ -292,7 +288,6 @@ object AssParser {
         endMs: Long,
         sheet: AssStyleSheet
     ): SubtitleCue? {
-        // 过滤纯矢量绘图特效行（避免屏幕上弹出乱码坐标）
         if (DRAW_TAG_REGEX.containsMatchIn(rawPayload)) return null
 
         val styleDef = sheet.styles[styleName.lowercase(Locale.ROOT)]
@@ -302,14 +297,12 @@ object AssParser {
         var currentColor: Int? = styleDef?.primaryColor
         var alignTop = styleDef?.alignTop ?: false
 
-        // 检查全局定位标签（顶部注释等）
         val alignMatch = ALIGN_TAG_REGEX.find(rawPayload)
         if (alignMatch != null) {
             val an = alignMatch.groupValues[1].toIntOrNull() ?: 2
             alignTop = an in 7..9
         }
 
-        // 跳过复杂屏幕任意坐标特效（如字幕组满屏 Logo，仅在含 \pos 且文字很短且无对白时才略过；常规双语行保留）
         val normalized = rawPayload
             .replace("\\N", "\n")
             .replace("\\n", "\n")
@@ -329,9 +322,8 @@ object AssParser {
                     }
                 }
                 val tags = m.groupValues[1]
-                // 还原 \r 样式重置
                 if (tags.contains("\\r")) {
-                    val resetName = Regex("""\\r([^\\]*)""").find(tags)?.groupValues?.getOrNull(1)?.trim()
+                    val resetName = RESET_TAG_REGEX.find(tags)?.groupValues?.getOrNull(1)?.trim()
                     val resetStyle = if (!resetName.isNullOrBlank()) {
                         sheet.styles[resetName.lowercase(Locale.ROOT)] ?: styleDef
                     } else styleDef
@@ -340,14 +332,12 @@ object AssParser {
                     } else 1.0f
                     currentColor = resetStyle?.primaryColor
                 }
-                // 提取行内字号 \fs
                 FS_TAG_REGEX.find(tags)?.let { fsM ->
                     val fs = fsM.groupValues[1].toFloatOrNull()
                     if (fs != null && fs > 4f) {
                         currentScale = (fs / sheet.baseFontSize).coerceIn(0.45f, 1.85f)
                     }
                 }
-                // 提取行内主色 \c 或 \1c (&HBBGGRR&)
                 COLOR_TAG_REGEX.find(tags)?.let { cM ->
                     parseAssColor("&H${cM.groupValues[1]}&")?.let { currentColor = it }
                 }
@@ -365,16 +355,12 @@ object AssParser {
             }
         }
 
-        // 若是复杂多坐标屏幕特效且超过 6 行，避免铺满屏幕
         if (parsedLines.isEmpty() || (POS_TAG_REGEX.containsMatchIn(rawPayload) && parsedLines.size > 6)) {
             return null
         }
         return SubtitleCue(startMs, endMs, parsedLines, alignTop)
     }
 
-    /**
-     * ASS 颜色为 BGR(A) 顺序：&HAABBGGRR 或 &HBBGGRR&
-     */
     private fun parseAssColor(raw: String): Int? {
         val hex = raw.trim().removePrefix("&H").removePrefix("&h").removeSuffix("&").trim()
         if (hex.length != 6 && hex.length != 8) return null
@@ -413,7 +399,7 @@ object AssParser {
     }
 }
 
-// ==================== 字幕压缩解包工具（兼容 MKV Zlib / HeaderStripping） ====================
+// ==================== 字幕压缩解包工具 ====================
 
 object MkvBlockDecoder {
     fun decompressIfNeeded(raw: ByteArray, track: ParsedSubtitleTrack): ByteArray {
@@ -458,7 +444,6 @@ object MkvBlockDecoder {
         styleSheet: AssStyleSheet?
     ): SubtitleCue? {
         if (rawBlock.size < 4) return null
-        // 跳过 TrackNumber VINT
         val first = rawBlock[0].toInt() and 0xFF
         var mask = 0x80
         var vintLen = 1
@@ -466,7 +451,7 @@ object MkvBlockDecoder {
             mask = mask shr 1
             vintLen++
         }
-        val headerEnd = vintLen + 3 // TrackNumber + 2字节相对时间戳 + 1字节Flags
+        val headerEnd = vintLen + 3
         if (headerEnd >= rawBlock.size) return null
 
         val relTime = ((rawBlock[vintLen].toInt() shl 8) or (rawBlock[vintLen + 1].toInt() and 0xFF)).toShort().toLong()
@@ -495,9 +480,6 @@ object MkvBlockDecoder {
 
 object LocalSubtitleExtractor {
 
-    /**
-     * 提取本地 MKV 指定内嵌字幕（EBML 跳读法跳过视频体，并将结果缓存至 50MB 上限临时区）
-     */
     fun extractLocalMkvTrack(
         context: Context,
         filePath: String,
@@ -512,7 +494,7 @@ object LocalSubtitleExtractor {
         val isAss = targetTrack.codec == "ASS" || targetTrack.codec == "SSA"
         val cacheFile = TempCacheManager.fileFor(context, cacheKey, "srt")
 
-        // 仅 SRT/纯文本字幕走磁盘缓存（ASS 每次直接跳读 1~2 秒提取，既不会读空，也能完整保留中文大/英文小和颜色样式）
+        // 仅缓存 SRT/纯文本，ASS 每次直接跳读提取保留中大英小与颜色样式
         if (!isAss && cacheFile.exists() && cacheFile.length() > 16) {
             TempCacheManager.touch(cacheFile)
             val txt = SmartCharsetDecoder.decode(cacheFile.readBytes())
@@ -529,7 +511,6 @@ object LocalSubtitleExtractor {
             val total = stream.length()
             val reader = FastSkipReader(stream, total)
 
-            // 跳过 EBML Header，找到 Segment
             val ebmlId = reader.readEbmlId()
             if (ebmlId != 0x1A45DFA3L) return emptyList()
             val ebmlSize = reader.readEbmlSize()
@@ -537,26 +518,29 @@ object LocalSubtitleExtractor {
             reader.seek(reader.pos + ebmlSize)
 
             while (reader.pos < total && !isCancelled()) {
+                val topStart = reader.pos
                 val id = reader.readEbmlId()
                 if (id < 0) break
                 val size = reader.readEbmlSize()
                 if (size == -2L) break
+                val payloadStart = reader.pos
                 if (id == 0x18538067L) { // Segment
-                    val segEnd = if (size < 0) total else minOf(total, reader.pos + size)
+                    val segEnd = if (size < 0) total else minOf(total, payloadStart + size)
                     scanClusters(reader, segEnd, headerInfo.timecodeScale, targetTrack, styleSheet, cues, isCancelled)
                     break
                 } else {
                     if (size < 0) break
-                    reader.seek(reader.pos + size)
+                    val next = payloadStart + size
+                    if (next <= topStart) break
+                    reader.seek(next)
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         } finally {
             try { stream?.close() } catch (_: Exception) {}
         }
 
         val sorted = cues.sortedBy { it.startMs }
-        // 仅将 SRT/纯文本字幕写入 50MB 限额缓存
         if (!isAss && sorted.isNotEmpty() && !isCancelled()) {
             try {
                 writeCuesToCacheFile(cacheFile, sorted)
@@ -577,31 +561,34 @@ object LocalSubtitleExtractor {
         isCancelled: () -> Boolean
     ) {
         while (reader.pos < segEnd && !isCancelled()) {
+            val elemStart = reader.pos
             val id = reader.readEbmlId()
             if (id < 0) break
             val size = reader.readEbmlSize()
             if (size == -2L) break
-            val elemEnd = if (size < 0) segEnd else minOf(segEnd, reader.pos + size)
+            val elemPayloadStart = reader.pos
+            val elemEnd = if (size < 0) segEnd else minOf(segEnd, elemPayloadStart + size)
 
             if (id == 0x1F43B675L) { // Cluster
                 var clusterTime = 0L
                 while (reader.pos < elemEnd && !isCancelled()) {
+                    val childStart = reader.pos
                     val cId = reader.readEbmlId()
                     if (cId < 0) break
-                    val cSize = reader.readEbmlSize()
-                    if (cSize == -2L) break
                     if (cId == 0x1F43B675L) {
-                        // 遇到未知长度 Cluster 里的下一个 Cluster，回退处理
-                        reader.seek(reader.pos - 4)
+                        reader.seek(childStart)
                         break
                     }
-                    val cNext = if (cSize < 0) elemEnd else minOf(elemEnd, reader.pos + cSize)
+                    val cSize = reader.readEbmlSize()
+                    if (cSize == -2L) break
+                    val cPayloadStart = reader.pos
+                    val cNext = if (cSize < 0) elemEnd else minOf(elemEnd, cPayloadStart + cSize)
 
                     when (cId) {
-                        0xE7L -> { // Cluster Timecode
+                        0xE7L -> {
                             if (cSize in 1..8) clusterTime = reader.readUInt(cSize.toInt())
                         }
-                        0xA3L -> { // SimpleBlock
+                        0xA3L -> {
                             if (cSize in 4..(128 * 1024)) {
                                 val peekTrack = reader.peekVintTrackNumber()
                                 if (peekTrack == targetTrack.trackNumber) {
@@ -614,10 +601,11 @@ object LocalSubtitleExtractor {
                                 }
                             }
                         }
-                        0xA0L -> { // BlockGroup
+                        0xA0L -> {
                             var matchedBlock: ByteArray? = null
                             var duration = -1L
                             while (reader.pos < cNext) {
+                                val bStart = reader.pos
                                 val bId = reader.readEbmlId()
                                 if (bId < 0) break
                                 val bSize = reader.readEbmlSize()
@@ -633,7 +621,8 @@ object LocalSubtitleExtractor {
                                         if (bSize in 1..8) duration = reader.readUInt(bSize.toInt())
                                     }
                                 }
-                                reader.seek(bNext)
+                                if (bNext <= bStart) break
+                                if (reader.pos != bNext) reader.seek(bNext)
                             }
                             if (matchedBlock != null) {
                                 MkvBlockDecoder.decodeBlockToCue(
@@ -642,19 +631,17 @@ object LocalSubtitleExtractor {
                             }
                         }
                     }
-                    if (cNext <= reader.pos) break
-                    reader.seek(cNext)
+                    // 关键修复：与 childStart 比较，避免读完 0xE7 时间戳后 reader.pos == cNext 误退出
+                    if (cNext <= childStart) break
+                    if (reader.pos != cNext) reader.seek(cNext)
                 }
             } else {
-                if (elemEnd <= reader.pos) break
-                reader.seek(elemEnd)
+                if (elemEnd <= elemStart) break
+                if (reader.pos != elemEnd) reader.seek(elemEnd)
             }
         }
     }
 
-    /**
-     * 快速提取 MP4 内嵌文本字幕（tx3g / wvtt）：仅按索引读取字幕样本，毫秒级完成
-     */
     fun extractMp4Track(
         source: MediaSource,
         filePath: String,
@@ -701,8 +688,8 @@ object LocalSubtitleExtractor {
             var timescale = 1000L
             val sampleSizes = mutableListOf<Int>()
             val chunkOffsets = mutableListOf<Long>()
-            val stscEntries = mutableListOf<Triple<Int, Int, Int>>() // firstChunk, samplesPerChunk, descIdx
-            val sttsEntries = mutableListOf<Pair<Int, Long>>() // count, delta
+            val stscEntries = mutableListOf<Triple<Int, Int, Int>>()
+            val sttsEntries = mutableListOf<Pair<Int, Long>>()
             var foundTarget = false
 
             walkBoxes(moov, 0, moovLen) { type, s, e ->
@@ -785,7 +772,6 @@ object LocalSubtitleExtractor {
 
             if (!foundTarget || sampleSizes.isEmpty() || chunkOffsets.isEmpty()) return emptyList()
 
-            // 展开每个 sample 的时间与字节偏移
             val sampleDurations = mutableListOf<Long>()
             for ((cnt, delta) in sttsEntries) {
                 repeat(cnt) { sampleDurations.add(delta) }
@@ -814,7 +800,6 @@ object LocalSubtitleExtractor {
                         val buf = ByteArray(sz)
                         stream.seek(fileOff)
                         if (readFully(stream, buf, sz) == sz) {
-                            // tx3g 格式前 2 字节为 UTF-8 文本长度
                             val txtLen = ((buf[0].toInt() and 0xFF) shl 8) or (buf[1].toInt() and 0xFF)
                             val text = if (txtLen in 1..(sz - 2)) {
                                 String(buf, 2, txtLen, StandardCharsets.UTF_8).trim()
@@ -830,7 +815,7 @@ object LocalSubtitleExtractor {
                 }
             }
             return cues.sortedBy { it.startMs }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             return emptyList()
         } finally {
             try { stream?.close() } catch (_: Exception) {}
@@ -896,8 +881,8 @@ object LocalSubtitleExtractor {
             private set
 
         fun seek(newPos: Long) {
-            pos = newPos
-            if (newPos < bufStart || newPos >= bufStart + bufLen) bufLen = 0
+            pos = newPos.coerceIn(0L, total)
+            if (pos < bufStart || pos >= bufStart + bufLen) bufLen = 0
         }
 
         private fun ensure(): Boolean {
@@ -996,7 +981,7 @@ object LocalSubtitleExtractor {
     }
 }
 
-// ==================== SMB 代理 MKV 旁路窃听器（零额外带宽提取内嵌字幕） ====================
+// ==================== SMB 代理 MKV 旁路窃听器 ====================
 
 class MkvLiveSubtitleSniffer(
     private val timecodeScale: Long,
@@ -1013,7 +998,6 @@ class MkvLiveSubtitleSniffer(
     private val cuesByTrack = ConcurrentHashMap<Int, MutableList<SubtitleCue>>()
     private val seenKeys = ConcurrentHashMap<String, Boolean>()
 
-    // 流式解析状态机
     private var syncedToCluster = false
     private var expectedOffset = -1L
     private var skipRemaining = 0L
@@ -1032,7 +1016,6 @@ class MkvLiveSubtitleSniffer(
     fun onChunk(chunkOffset: Long, chunkData: ByteArray) {
         if (trackMap.isEmpty() || chunkData.isEmpty()) return
 
-        // 如果发生了快进/跳转（偏移不连续），重置状态并在新块里重新锁定 Cluster (1F 43 B6 75)
         if (expectedOffset != chunkOffset) {
             syncedToCluster = false
             skipRemaining = 0L
@@ -1057,7 +1040,6 @@ class MkvLiveSubtitleSniffer(
         var idx = 0
         val len = data.size
 
-        // O(1) 跳过之前未读完的视频/音频大块
         if (skipRemaining > 0L) {
             val toSkip = minOf(skipRemaining, len.toLong()).toInt()
             idx += toSkip
@@ -1074,7 +1056,6 @@ class MkvLiveSubtitleSniffer(
             if (!syncedToCluster) {
                 val found = findClusterSync(data, idx, len)
                 if (found < 0) {
-                    // 保留末尾 3 字节防 Cluster 4 字节魔数跨块
                     val keep = minOf(3, len - idx)
                     if (keep > 0) carry = data.copyOfRange(len - keep, len)
                     return
@@ -1083,40 +1064,41 @@ class MkvLiveSubtitleSniffer(
                 syncedToCluster = true
             }
 
-            // 预留至少 16 字节读取 EBML ID + Size
             if (len - idx < 16) {
                 carry = data.copyOfRange(idx, len)
                 return
             }
 
-            val idRes = readEbmlId(data, idx, len) ?: run {
+            val idRes = readEbmlId(data, idx, len)
+            if (idRes == null) {
                 syncedToCluster = false
                 idx++
-                return@onChunk
+                continue
             }
             val id = idRes.first
             val idEnd = idRes.second
-            val sizeRes = readEbmlSize(data, idEnd, len) ?: run {
+            val sizeRes = readEbmlSize(data, idEnd, len)
+            if (sizeRes == null) {
                 syncedToCluster = false
                 idx++
-                return@onChunk
+                continue
             }
             val size = sizeRes.first
             val payloadStart = sizeRes.second
 
             when (id) {
-                0x1F43B675L -> { // Cluster
+                0x1F43B675L -> {
                     flushPendingBlockGroup()
                     currentClusterTime = 0L
                     idx = payloadStart
                 }
-                0xA0L -> { // BlockGroup
+                0xA0L -> {
                     flushPendingBlockGroup()
                     inBlockGroup = true
                     blockGroupEndStreamPos = if (size > 0) (baseStreamPos + payloadStart + size) else -1L
                     idx = payloadStart
                 }
-                0xE7L -> { // Cluster Timecode
+                0xE7L -> {
                     if (size in 1..8) {
                         if (payloadStart + size.toInt() > len) {
                             carry = data.copyOfRange(idx, len)
@@ -1129,7 +1111,7 @@ class MkvLiveSubtitleSniffer(
                         idx = payloadStart
                     }
                 }
-                0x9BL -> { // BlockDuration
+                0x9BL -> {
                     if (size in 1..8) {
                         if (payloadStart + size.toInt() > len) {
                             carry = data.copyOfRange(idx, len)
@@ -1141,17 +1123,16 @@ class MkvLiveSubtitleSniffer(
                         idx = payloadStart
                     }
                 }
-                0xA1L, 0xA3L -> { // Block / SimpleBlock
+                0xA1L, 0xA3L -> {
+                    if (id == 0xA3L) flushPendingBlockGroup()
                     if (size < 4) {
                         idx = if (size >= 0) payloadStart + size.toInt() else payloadStart
                         continue
                     }
-                    // 先读 TrackNumber VINT，不是字幕轨就直接 O(1) 跳过整个视频/音频帧！
                     val trackVint = readEbmlSize(data, payloadStart, len)
                     val trackNum = trackVint?.first?.toInt() ?: -1
                     if (trackNum in trackMap && size <= 64 * 1024) {
                         if (payloadStart + size.toInt() > len) {
-                            // 字幕块刚好跨 512KB 块边界，完整留到下一块再解
                             carry = data.copyOfRange(idx, len)
                             return
                         }
@@ -1175,7 +1156,6 @@ class MkvLiveSubtitleSniffer(
                 }
                 else -> {
                     if (size < 0 || size > 64L * 1024 * 1024) {
-                        // 异常元素：重新同步到下一个 Cluster
                         syncedToCluster = false
                         idx++
                     } else {
@@ -1188,6 +1168,10 @@ class MkvLiveSubtitleSniffer(
                         }
                     }
                 }
+            }
+
+            if (inBlockGroup && blockGroupEndStreamPos > 0L && baseStreamPos + idx >= blockGroupEndStreamPos) {
+                flushPendingBlockGroup()
             }
         }
     }
@@ -1222,7 +1206,6 @@ class MkvLiveSubtitleSniffer(
         val list = cuesByTrack.getOrPut(trackNumber) { mutableListOf() }
         synchronized(list) {
             list.add(cue)
-            // 控制内存上限（保留最近 3000 条足够一整部 3 小时电影）
             if (list.size > 3000) list.removeAt(0)
         }
     }
