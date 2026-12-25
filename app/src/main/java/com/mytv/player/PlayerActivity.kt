@@ -241,9 +241,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
             updateTelemetryText()
-            if (activePanel == PanelMode.SUB_TRACK || activePanel == PanelMode.SUB_SYNC) {
-                refreshActivePanelSubtitleMeta()
-            }
             handler.postDelayed(this, 600)
         }
     }
@@ -531,14 +528,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         panelTitleView = TextView(this).apply {
             textSize = 18f
             setTextColor(UiKit.TEXT_PRIMARY)
+            setPadding(0, 0, 0, UiKit.dp(this@PlayerActivity, 6))
         }
         rightPanelCard.addView(panelTitleView)
 
         panelSubTitleView = TextView(this).apply {
             textSize = 12f
             setTextColor(UiKit.ACCENT_GREEN)
-            setPadding(0, UiKit.dp(this@PlayerActivity, 3), 0, UiKit.dp(this@PlayerActivity, 8))
-            maxLines = 2
+            setPadding(0, 0, 0, UiKit.dp(this@PlayerActivity, 8))
+            setLineSpacing(UiKit.dp(this@PlayerActivity, 2).toFloat(), 1f)
+            maxLines = 4
             ellipsize = TextUtils.TruncateAt.END
             visibility = View.GONE
         }
@@ -579,9 +578,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             PanelMode.SUB_SYNC, PanelMode.RATIO ->
                 (screenW * 0.27f).toInt().coerceIn(UiKit.dp(this, 270), UiKit.dp(this, 380))
             PanelMode.SUB_STYLE ->
-                (screenW * 0.31f).toInt().coerceIn(UiKit.dp(this, 300), UiKit.dp(this, 430))
+                (screenW * 0.32f).toInt().coerceIn(UiKit.dp(this, 310), UiKit.dp(this, 440))
             else ->
-                (screenW * 0.34f).toInt().coerceIn(UiKit.dp(this, 320), UiKit.dp(this, 470))
+                (screenW * 0.36f).toInt().coerceIn(UiKit.dp(this, 340), UiKit.dp(this, 500))
         }
         val lp = rightPanelCard.layoutParams as FrameLayout.LayoutParams
         lp.width = targetWidth
@@ -628,12 +627,18 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun buildSubtitleTrackPanel() {
         panelTitleView.text = "字幕选择"
-        refreshActivePanelSubtitleMeta()
+        // 不再显示“当前：...”重复行，直接用列表打钩表明当前选中项
+        panelSubTitleView.visibility = View.GONE
         panelSelectedIndex = subtitleOptions.indexOfFirst { it.id == activeSubtitleOption.id }.coerceAtLeast(0)
 
         subtitleOptions.forEachIndexed { idx, opt ->
             val mark = if (opt.id == activeSubtitleOption.id) "✓ " else "   "
-            val row = createSimplePanelRow(mark + opt.label, isActive = opt.id == activeSubtitleOption.id) {
+            // 外挂字幕名通常很长且仅结尾不同：强制单行中间省略（头 + ... + 完整结尾）
+            val row = createSimplePanelRow(
+                label = mark + opt.label,
+                isActive = opt.id == activeSubtitleOption.id,
+                singleLineMiddle = true
+            ) {
                 panelSelectedIndex = idx
                 selectSubtitleOption(opt, manual = true)
                 closeRightPanel()
@@ -646,7 +651,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun buildSubtitleSyncPanel() {
         panelTitleView.text = "字幕同步"
-        refreshActivePanelSubtitleMeta()
+        // 去掉“当前：...”提示行，保持极简紧凑
+        panelSubTitleView.visibility = View.GONE
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -679,7 +685,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         syncStepTextView = stepTv
         box.addView(stepTv)
 
-        // 兼顾模拟器/鼠标点击的 3 个快捷操作按钮（不抢 TV 遥控器按键焦点）
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -714,8 +719,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun buildSubtitleStylePanel() {
         panelTitleView.text = "字幕样式"
-        panelSubTitleView.visibility = View.VISIBLE
-        panelSubTitleView.text = "左侧字幕实时预览（调节后全局保存）"
+        updateStylePanelSubtitleTip()
 
         val labels = listOf("文字大小", "垂直位置", "文字颜色", "文字描边", "文字背景", "ASS 样式")
         labels.forEachIndexed { idx, label ->
@@ -758,12 +762,43 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         panelFooterView.text = "上下选项 · 左右实时调节 · 返回关闭"
     }
 
+    private fun isCurrentSubtitleAss(): Boolean {
+        return when (activeSubtitleOption.kind) {
+            SubtitleSourceKind.EXTERNAL -> {
+                val ext = MediaFormats.extOf(activeSubtitleOption.externalName)
+                ext == "ass" || ext == "ssa"
+            }
+            SubtitleSourceKind.EMBEDDED_LOCAL, SubtitleSourceKind.EMBEDDED_SMB_LIVE -> {
+                val codec = activeSubtitleOption.embeddedTrack?.codec ?: ""
+                codec.equals("ASS", ignoreCase = true) || codec.equals("SSA", ignoreCase = true)
+            }
+            else -> false
+        }
+    }
+
+    private fun updateStylePanelSubtitleTip() {
+        panelSubTitleView.visibility = View.VISIBLE
+        if (isCurrentSubtitleAss()) {
+            if (subtitleSettings.preserveAssStyle) {
+                panelSubTitleView.setTextColor(UiKit.ACCENT_ORANGE)
+                panelSubTitleView.text = "当前为 ASS 字幕（保留自带样式）：文字颜色等部分选项暂不生效，如需覆盖请将“ASS 样式”改为“统一覆盖”。调节后全局保存。"
+            } else {
+                panelSubTitleView.setTextColor(UiKit.ACCENT_GREEN)
+                panelSubTitleView.text = "当前为 ASS 字幕（已统一覆盖）：所有样式选项均生效，调节后全局保存。"
+            }
+        } else {
+            panelSubTitleView.setTextColor(UiKit.ACCENT_GREEN)
+            panelSubTitleView.text = "左侧字幕实时预览，调节后全局保存。"
+        }
+    }
+
     private fun buildAudioPanel() {
         refreshAudioTracks()
         panelTitleView.text = "选择音轨（音频直通）"
 
         if (audioTracks.isEmpty()) {
             panelSubTitleView.visibility = View.VISIBLE
+            panelSubTitleView.setTextColor(UiKit.TEXT_SECONDARY)
             panelSubTitleView.text = "当前视频仅检测到默认音轨"
             panelFooterView.text = "按返回键关闭"
             return
@@ -821,7 +856,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         playlist.forEachIndexed { idx, item ->
             val isCur = idx == playlistIndex
             val prefix = if (isCur) "▶ " else "${idx + 1}. "
-            val row = createSimplePanelRow(prefix + item.name, isActive = isCur) {
+            val row = createSimplePanelRow(prefix + item.name, isActive = isCur, singleLineMiddle = true) {
                 panelSelectedIndex = idx
                 closeRightPanel()
                 if (idx != playlistIndex) switchToEpisode(idx)
@@ -836,6 +871,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         label: String,
         isActive: Boolean = false,
         isDisabled: Boolean = false,
+        singleLineMiddle: Boolean = false,
         onClick: () -> Unit
     ): LinearLayout {
         return LinearLayout(this).apply {
@@ -854,8 +890,18 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             addView(TextView(this@PlayerActivity).apply {
                 text = label
                 textSize = 14f
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
+                if (singleLineMiddle) {
+                    isSingleLine = true
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                } else {
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
                 setTextColor(
                     when {
                         isDisabled -> UiKit.TEXT_MUTED
@@ -890,22 +936,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 panelScrollView.smoothScrollTo(0, bottom - visH)
             }
         }
-    }
-
-    private fun refreshActivePanelSubtitleMeta() {
-        val countInfo = when (activeSubtitleOption.kind) {
-            SubtitleSourceKind.EMBEDDED_SMB_LIVE -> {
-                val tn = activeSubtitleOption.embeddedTrack?.trackNumber ?: -1
-                "（已流式提取 ${liveSniffer?.cueCount(tn) ?: 0} 条）"
-            }
-            SubtitleSourceKind.EXTERNAL, SubtitleSourceKind.EMBEDDED_LOCAL -> {
-                if (subtitleLoadingNote.isNotBlank()) "（$subtitleLoadingNote）"
-                else "（共 ${staticSubtitleCues.size} 条）"
-            }
-            else -> ""
-        }
-        panelSubTitleView.visibility = View.VISIBLE
-        panelSubTitleView.text = "当前：${activeSubtitleOption.label} $countInfo"
     }
 
     private fun refreshStyleRowValues() {
@@ -943,6 +973,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             5 -> applySubtitleSettings(subtitleSettings.copy(preserveAssStyle = !subtitleSettings.preserveAssStyle))
         }
         refreshStyleRowValues()
+        if (activePanel == PanelMode.SUB_STYLE) {
+            updateStylePanelSubtitleTip()
+        }
         renderSubtitlesNow()
     }
 
@@ -1011,7 +1044,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             showAlertBanner("画面比例：${aspectMode.label}")
             closeRightPanel()
         } else {
-            // 实时更新列表中 ✓ 标记
             val all = AspectMode.values()
             panelRows.forEachIndexed { idx, row ->
                 val tv = row.getChildAt(0) as? TextView ?: return@forEachIndexed
@@ -1315,6 +1347,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         subtitleLoadingNote = ""
         val gen = subtitleLoadGen.incrementAndGet()
         updateSubtitleButtonLabel()
+        if (activePanel == PanelMode.SUB_STYLE) updateStylePanelSubtitleTip()
 
         when (option.kind) {
             SubtitleSourceKind.OFF -> {
@@ -1433,7 +1466,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun renderSubtitlesNow() {
-        // 仅在调节「字幕样式」且无真实台词时才展示样板预览；调同步时绝不弹假字干扰对口型
         val allowPreview = activePanel == PanelMode.SUB_STYLE
 
         if (activeSubtitleOption.kind == SubtitleSourceKind.OFF) {
@@ -1446,7 +1478,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             try { mp.currentPosition.toLong() } catch (_: Exception) { 0L }
         } else 0L
 
-        // delayMs < 0（提前）：视频 0:50 时查 1:00 台词；delayMs > 0（推迟）：视频 1:10 时查 1:00 台词
         val queryMs = posMs - subtitleDelayMs
 
         val active: List<SubtitleCue> = when (activeSubtitleOption.kind) {
@@ -1542,7 +1573,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 refreshAudioTracks()
                 player.start()
 
-                // 恢复上次播放进度与该片记忆的字幕同步值
                 val saved = AppStore.getProgress(this, AppStore.videoKeyOf(shortcut, filePath))
                 val notes = mutableListOf<String>()
                 if (saved != null) {
@@ -1778,7 +1808,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // ==================== 遥控器按键分发 ====================
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        // 1. 右上角悬浮卡片优先接管按键
         if (activePanel != PanelMode.NONE) {
             if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_MENU) {
                 closeRightPanel()
@@ -1876,7 +1905,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }
 
-        // 2. 自动连播倒计时期间拦截确定/返回
         if (autoNextActive) {
             if (keyCode == KeyEvent.KEYCODE_BACK) {
                 cancelAutoNext()
@@ -1889,7 +1917,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }
 
-        // 3. 底部设置栏模式
         if (capsuleMode) {
             if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_MENU) {
                 exitCapsuleMode()
@@ -1898,7 +1925,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             return super.onKeyDown(keyCode, event)
         }
 
-        // 4. 正常观影模式（菜单键 = 下键，统一呼出底部栏）
         return when (keyCode) {
             KeyEvent.KEYCODE_DPAD_CENTER,
             KeyEvent.KEYCODE_ENTER,
