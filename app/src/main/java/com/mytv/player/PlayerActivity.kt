@@ -1621,4 +1621,218 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         if (!subtitleDrawerOpen && !capsuleMode && isSeekPreviewing && (
-                keyCode == Key
+                keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+                keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                keyCode == KeyEvent.KEYCODE_MEDIA_REWIND ||
+                keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+            )
+        ) {
+            commitSeekPreview()
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
+    private fun handleSeekKeyStep(direction: Int, repeatCount: Int) {
+        val mp = mediaPlayer ?: return
+        if (!isPrepared) return
+        val dur = mp.duration.coerceAtLeast(0)
+        if (dur <= 0) return
+
+        val now = System.currentTimeMillis()
+        if (!isSeekPreviewing) {
+            isSeekPreviewing = true
+            seekBasePosMs = mp.currentPosition
+            seekAccumDeltaMs = 0
+            seekHoldStartMs = now
+            seekLastStepTickMs = 0L
+        }
+
+        if (repeatCount > 0 && now - seekLastStepTickMs < 150) return
+        seekLastStepTickMs = now
+
+        val heldMs = now - seekHoldStartMs
+        val stepMs = when {
+            heldMs >= 3000L -> 60_000
+            heldMs >= 1200L -> 30_000
+            else -> 10_000
+        }
+
+        val proposedTarget = (seekBasePosMs + seekAccumDeltaMs + direction * stepMs).coerceIn(0, dur)
+        seekAccumDeltaMs = proposedTarget - seekBasePosMs
+
+        val absDelta = kotlin.math.abs(seekAccumDeltaMs)
+        val signLabel = if (seekAccumDeltaMs >= 0) "快进 +" else "快退 -"
+        seekPreviewDelta.text = "$signLabel${MediaFormats.formatDuration(absDelta.toLong())}"
+        seekPreviewTarget.text = "${MediaFormats.formatDuration(proposedTarget.toLong())} / ${MediaFormats.formatDuration(dur.toLong())}"
+        seekPreviewHint.text = "松手立即跳转 · 当前步进 ${stepMs / 1000}秒（按返回取消）"
+        seekPreviewBox.visibility = View.VISIBLE
+
+        hudLayout.visibility = View.VISIBLE
+        handler.removeCallbacks(hideHudRunnable)
+        seekBar.progress = proposedTarget
+        currentTimeText.text = MediaFormats.formatDuration(proposedTarget.toLong())
+
+        handler.removeCallbacks(commitSeekFallbackRunnable)
+        handler.postDelayed(commitSeekFallbackRunnable, 1500)
+    }
+
+    private fun commitSeekPreview() {
+        handler.removeCallbacks(commitSeekFallbackRunnable)
+        val mp = mediaPlayer
+        val dur = mp?.duration?.coerceAtLeast(0) ?: 0
+        val target = (seekBasePosMs + seekAccumDeltaMs).coerceIn(0, dur)
+        isSeekPreviewing = false
+        seekPreviewBox.visibility = View.GONE
+        if (isPrepared && mp != null) {
+            seekToPos(target)
+        }
+        showHudTemporarily()
+    }
+
+    private fun cancelSeekPreview() {
+        handler.removeCallbacks(commitSeekFallbackRunnable)
+        isSeekPreviewing = false
+        seekPreviewBox.visibility = View.GONE
+        showHudTemporarily()
+    }
+
+    private fun togglePlayPause() {
+        val mp = mediaPlayer ?: return
+        if (!isPrepared) return
+        if (mp.isPlaying) {
+            mp.pause()
+            saveCurrentProgressIfPrepared()
+            handler.removeCallbacks(hideHudRunnable)
+            hudLayout.visibility = View.VISIBLE
+            showAlertBanner("已暂停")
+        } else {
+            mp.start()
+            showHudTemporarily()
+        }
+    }
+
+    private fun seekToPos(targetMs: Int) {
+        val mp = mediaPlayer ?: return
+        if (!isPrepared) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            mp.seekTo(targetMs.toLong(), MediaPlayer.SEEK_CLOSEST_SYNC)
+        } else {
+            mp.seekTo(targetMs)
+        }
+        seekBar.progress = targetMs
+        currentTimeText.text = MediaFormats.formatDuration(targetMs.toLong())
+    }
+
+    private fun updateTelemetryText() {
+        if (topTelemetryBar.visibility != View.VISIBLE) return
+        val w = if (videoWidth > 0) videoWidth else headerInfo.width
+        val h = if (videoHeight > 0) videoHeight else headerInfo.height
+        val resPart = if (w > 0 && h > 0) "${w}×${h}" else "探测中"
+        val vCodec = headerInfo.videoCodec.ifBlank { "硬解" }
+
+        val audioLabel = audioTracks.firstOrNull { it.mediaPlayerIndex == selectedAudioMpIndex && it.mediaPlayerIndex >= 0 }?.label
+            ?: audioTracks.firstOrNull()?.label
+            ?: "系统直通"
+
+        val subSyncTag = if (activeSubtitleOption.kind != SubtitleSourceKind.OFF && subtitleSyncOffsetMs != 0L) {
+            " | 字幕同步:${formatSyncOffset(subtitleSyncOffsetMs)}"
+        } else ""
+
+        if (shortcut.type == SourceType.LOCAL) {
+            topTelemetryBar.text = "本地直读 | $vCodec $resPart | 音轨: $audioLabel$subSyncTag"
+            return
+        }
+
+        val stats = AdaptiveCacheProxy.currentStats()
+        if (stats == null) {
+            topTelemetryBar.text = "SMB 代理连接中... | $vCodec $resPart | 音轨: $audioLabel$subSyncTag"
+        } else {
+            val bufMb = stats.bufferedBytes / (1024.0 * 1024.0)
+            val maxMb = stats.maxBytes / (1024.0 * 1024.0)
+            val speedStr = MediaFormats.formatSpeed(stats.speedBytesPerSec)
+            topTelemetryBar.text = String.format(
+                Locale.US,
+                "%s %s | 音轨: %s | 网速: %s | 缓存: %.1f/%.0fMB (%s)%s",
+                vCodec, resPart, audioLabel, speedStr, bufMb, maxMb, stats.tierLabel, subSyncTag
+            )
+        }
+    }
+
+    private fun saveCurrentProgressIfPrepared() {
+        val mp = mediaPlayer ?: return
+        if (!isPrepared) return
+        try {
+            val pos = mp.currentPosition.toLong()
+            val dur = mp.duration.coerceAtLeast(0).toLong()
+            if (dur > 0L) {
+                val savePos = if (pos >= dur - 10_000L) 0L else pos
+                saveCurrentProgress(savePos, dur)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun saveCurrentProgress(positionMs: Long, durationMs: Long) {
+        if (durationMs <= 0L) return
+        AppStore.saveProgress(
+            this,
+            PlaybackRecord(
+                videoKey = AppStore.videoKeyOf(shortcut, filePath),
+                fileName = fileName,
+                filePath = filePath,
+                fileSize = fileSize,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                updatedAt = System.currentTimeMillis(),
+                shortcutJson = shortcut.toJson().toString()
+            )
+        )
+    }
+
+    private fun showAlertBanner(msg: String) {
+        if (autoNextActive) return
+        alertBanner.text = msg
+        alertBanner.visibility = View.VISIBLE
+        handler.removeCallbacks(hideAlertRunnable)
+        handler.postDelayed(hideAlertRunnable, 4500)
+    }
+
+    private fun showHudTemporarily() {
+        if (subtitleDrawerOpen) return
+        hudLayout.visibility = View.VISIBLE
+        handler.removeCallbacks(hideHudRunnable)
+        if (!capsuleMode && !isSeekPreviewing) {
+            handler.postDelayed(hideHudRunnable, 4000)
+        }
+    }
+
+    private fun releaseAll(saveProgress: Boolean) {
+        if (saveProgress) saveCurrentProgressIfPrepared()
+        subtitleLoadGen.incrementAndGet()
+        isPrepared = false
+        isSeekPreviewing = false
+        autoNextActive = false
+        liveSniffer = null
+        handler.removeCallbacksAndMessages(null)
+        mediaPlayer?.apply {
+            try { stop() } catch (_: Exception) {}
+            release()
+        }
+        mediaPlayer = null
+        AdaptiveCacheProxy.stopCurrentSession()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        saveCurrentProgressIfPrepared()
+        if (isPrepared && mediaPlayer?.isPlaying == true) {
+            mediaPlayer?.pause()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        releaseAll(saveProgress = true)
+    }
+}
