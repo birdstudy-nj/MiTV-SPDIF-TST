@@ -43,7 +43,7 @@ jobs:
           path: keystore-base64.txt
           archive: false
 
-      # ===== 模式 B：正常打包 APK（自动读取固定签名 + 自动递增版本号） =====
+      # ===== 模式 B：正常打包 APK（固定签名 + 注入默认 TMDB Key + 自动版本号） =====
       - name: 拉取代码
         if: ${{ !inputs.generate_keystore }}
         uses: actions/checkout@v7
@@ -70,6 +70,8 @@ jobs:
 
       - name: 编译 APK
         if: ${{ !inputs.generate_keystore }}
+        env:
+          DEFAULT_TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: gradle assembleDebug -PbuildVersionCode=${{ github.run_number }}
 
       - name: 上传 APK 供下载
