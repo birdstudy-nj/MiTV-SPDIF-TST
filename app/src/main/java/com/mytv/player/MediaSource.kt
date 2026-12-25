@@ -9,6 +9,7 @@ import jcifs.context.BaseContext
 import jcifs.smb.NtlmPasswordAuthenticator
 import jcifs.smb.SmbAuthException
 import jcifs.smb.SmbFile
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.RandomAccessFile
@@ -26,8 +27,23 @@ interface RandomAccessStream : Closeable {
 
 interface MediaSource {
     fun listDirectory(path: String): List<MediaEntry>
+    fun listSubtitles(dirPath: String): List<MediaEntry>
     fun getFileLength(path: String): Long
     fun openRandomAccess(path: String): RandomAccessStream
+    fun readSmallFile(path: String, maxBytes: Int = 8 * 1024 * 1024): ByteArray
+}
+
+object MediaPathHelper {
+    fun parentDir(type: SourceType, filePath: String): String {
+        return when (type) {
+            SourceType.LOCAL -> File(filePath).parent ?: ""
+            SourceType.SMB -> {
+                val clean = filePath.trim('/')
+                val slash = clean.lastIndexOf('/')
+                if (slash > 0) clean.substring(0, slash) else ""
+            }
+        }
+    }
 }
 
 data class SmbTestResult(
@@ -200,6 +216,16 @@ class LocalMediaSource : MediaSource {
         return entries
     }
 
+    override fun listSubtitles(dirPath: String): List<MediaEntry> {
+        val dir = File(dirPath)
+        if (!dir.exists() || !dir.isDirectory || !dir.canRead()) return emptyList()
+        return dir.listFiles()
+            ?.filter { it.isFile && !it.name.startsWith(".") && MediaFormats.isSubtitle(it.name) }
+            ?.map { MediaEntry(it.name, it.absolutePath, false, it.length(), it.lastModified()) }
+            ?.sortedWith(compareBy(NaturalOrderComparator) { it.name })
+            .orEmpty()
+    }
+
     override fun getFileLength(path: String): Long = File(path).length()
 
     override fun openRandomAccess(path: String): RandomAccessStream {
@@ -209,6 +235,21 @@ class LocalMediaSource : MediaSource {
             override fun seek(position: Long) = raf.seek(position)
             override fun read(buffer: ByteArray, offset: Int, length: Int): Int = raf.read(buffer, offset, length)
             override fun close() = raf.close()
+        }
+    }
+
+    override fun readSmallFile(path: String, maxBytes: Int): ByteArray {
+        val f = File(path)
+        val len = f.length().coerceAtMost(maxBytes.toLong()).toInt().coerceAtLeast(0)
+        val out = ByteArray(len)
+        f.inputStream().use { ins ->
+            var off = 0
+            while (off < len) {
+                val n = ins.read(out, off, len - off)
+                if (n <= 0) break
+                off += n
+            }
+            return if (off == len) out else out.copyOf(off)
         }
     }
 }
@@ -279,7 +320,6 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
     }
 
     private fun <T> executeWithAutoDialect(block: (CIFSContext, SmbDialect) -> T): T {
-        // 固定自动探测顺序：优先已协商成功的版本，若失败则按 3.0 → 2.0 → 1.0 全兼容回退
         val order = linkedSetOf<SmbDialect>()
         preferredDialect?.let { order.add(it) }
         order.add(SmbDialect.SMB3)
@@ -338,6 +378,31 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
         }
     }
 
+    override fun listSubtitles(dirPath: String): List<MediaEntry> {
+        return try {
+            executeWithAutoDialect { ctx, _ ->
+                val url = buildSmbUrl(dirPath, true)
+                val children = SmbFile(url, ctx).listFiles() ?: return@executeWithAutoDialect emptyList()
+                val baseRel = dirPath.trim('/')
+                val result = mutableListOf<MediaEntry>()
+                for (child in children) {
+                    val rawName = child.name.trimEnd('/')
+                    if (rawName.startsWith(".") || rawName.endsWith("$")) continue
+                    val isDir = try { child.isDirectory } catch (_: Exception) { true }
+                    if (!isDir && MediaFormats.isSubtitle(rawName)) {
+                        val childRel = if (baseRel.isEmpty()) rawName else "$baseRel/$rawName"
+                        val len = try { child.length() } catch (_: Exception) { 0L }
+                        val mtime = try { child.lastModified() } catch (_: Exception) { 0L }
+                        result.add(MediaEntry(rawName, childRel, false, len, mtime))
+                    }
+                }
+                result.sortedWith(compareBy(NaturalOrderComparator) { it.name })
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     override fun getFileLength(path: String): Long {
         return executeWithAutoDialect { ctx, _ ->
             SmbFile(buildSmbUrl(path, false), ctx).length()
@@ -358,6 +423,25 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
         }
     }
 
+    override fun readSmallFile(path: String, maxBytes: Int): ByteArray {
+        return executeWithAutoDialect { ctx, _ ->
+            val smbFile = SmbFile(buildSmbUrl(path, false), ctx)
+            val baos = ByteArrayOutputStream()
+            val buf = ByteArray(32 * 1024)
+            var total = 0
+            smbFile.openInputStream().use { ins ->
+                while (total < maxBytes) {
+                    val toRead = minOf(buf.size, maxBytes - total)
+                    val n = ins.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    baos.write(buf, 0, n)
+                    total += n
+                }
+            }
+            baos.toByteArray()
+        }
+    }
+
     companion object {
         private fun isNetworkUnreachable(e: Throwable): Boolean {
             var cur: Throwable? = e
@@ -370,9 +454,6 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
             return false
         }
 
-        /**
-         * 固定按 SMB 3.0 → 2.0 → 1.0 全自动探测连接
-         */
         fun testConnection(config: ShortcutItem): SmbTestResult {
             if (config.host.isBlank()) {
                 return SmbTestResult(false, null, "请填写服务器 IP 或主机名")
