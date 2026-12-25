@@ -1205,7 +1205,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             try {
                 val remoteSource = MediaSourceFactory.create(shortcut)
                 val exactLen = if (fileSize > 0) fileSize else remoteSource.getFileLength(filePath)
-                if (exactLen <= 0) throw IllegalStateException("无法获取远程视频文件大小")
+                if (exactLen <= 0) {
+                    if (shortcut.type == SourceType.FTP) {
+                        runOnUiThread {
+                            showAlertBanner("FTP 未返回大小(${FtpMediaSource.lastSizeDiag})，已切流式直通")
+                        }
+                    } else {
+                        throw IllegalStateException("无法获取远程视频文件大小")
+                    }
+                }
                 val proxyUrl = AdaptiveCacheProxy.startSession(
                     context = this,
                     source = remoteSource,
