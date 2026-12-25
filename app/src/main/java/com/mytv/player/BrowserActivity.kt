@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
@@ -15,6 +17,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
@@ -23,6 +26,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 class BrowserActivity : Activity() {
 
@@ -35,6 +39,13 @@ class BrowserActivity : Activity() {
     private lateinit var detailTitle: TextView
     private lateinit var detailMeta: TextView
 
+    // 右栏按需 TMDB 影片卡片
+    private lateinit var tmdbCardBox: LinearLayout
+    private lateinit var tmdbPosterView: ImageView
+    private lateinit var tmdbTitleView: TextView
+    private lateinit var tmdbScoreView: TextView
+    private lateinit var tmdbOverviewView: TextView
+
     private val pathStack = mutableListOf<String>()
     private var currentPath: String = ""
     private var progressMap: Map<String, PlaybackRecord> = emptyMap()
@@ -42,6 +53,11 @@ class BrowserActivity : Activity() {
     private val displayedEntries = mutableListOf<MediaEntry?>()
     private val currentVideos = mutableListOf<MediaEntry>()
     private val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val tmdbLookupGen = AtomicInteger(0)
+    private var pendingTmdbRunnable: Runnable? = null
+    private val folderYearRegex = Regex("""(?:^|[^0-9])(19\d{2}|20[0-3]\d)(?:[^0-9]|$)""")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,10 +79,7 @@ class BrowserActivity : Activity() {
             return
         }
         shortcut = resolved
-        mediaSource = when (shortcut.type) {
-            SourceType.LOCAL -> LocalMediaSource()
-            SourceType.SMB -> SmbMediaSource(shortcut)
-        }
+        mediaSource = MediaSourceFactory.create(shortcut)
         currentPath = shortcut.path
 
         setupUi()
@@ -81,6 +94,11 @@ class BrowserActivity : Activity() {
         if (sel in displayedEntries.indices) {
             updateRightPane(displayedEntries[sel])
         }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        cancelPendingTmdb()
     }
 
     private fun setupUi() {
@@ -141,7 +159,7 @@ class BrowserActivity : Activity() {
         listView = ListView(this).apply {
             divider = null
             selector = UiKit.listSelectorBg(this@BrowserActivity)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.65f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.63f).apply {
                 rightMargin = UiKit.dp(this@BrowserActivity, 18)
             }
             setOnItemClickListener { _, _, position, _ ->
@@ -156,34 +174,109 @@ class BrowserActivity : Activity() {
         }
         body.addView(listView)
 
+        val rightScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            isFocusable = false
+            background = UiKit.roundedBg(this@BrowserActivity, UiKit.BG_CARD, 10, UiKit.BORDER_NORMAL, 1)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.37f)
+        }
+
         val rightPane = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = UiKit.roundedBg(this@BrowserActivity, UiKit.BG_CARD, 10, UiKit.BORDER_NORMAL, 1)
             setPadding(
-                UiKit.dp(this@BrowserActivity, 18),
-                UiKit.dp(this@BrowserActivity, 18),
-                UiKit.dp(this@BrowserActivity, 18),
-                UiKit.dp(this@BrowserActivity, 18)
+                UiKit.dp(this@BrowserActivity, 16),
+                UiKit.dp(this@BrowserActivity, 16),
+                UiKit.dp(this@BrowserActivity, 16),
+                UiKit.dp(this@BrowserActivity, 16)
             )
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.35f)
         }
+
+        // 按需 TMDB 影片信息区（仅在成功匹配电影后展示，查不到保持隐藏）
+        tmdbCardBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(this@BrowserActivity, Color.parseColor("#131822"), 8, UiKit.BORDER_NORMAL, 1)
+            setPadding(
+                UiKit.dp(this@BrowserActivity, 12),
+                UiKit.dp(this@BrowserActivity, 12),
+                UiKit.dp(this@BrowserActivity, 12),
+                UiKit.dp(this@BrowserActivity, 10)
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiKit.dp(this@BrowserActivity, 12) }
+            visibility = View.GONE
+        }
+
+        val tmdbHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+        }
+
+        tmdbPosterView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(Color.parseColor("#232B3A"))
+            layoutParams = LinearLayout.LayoutParams(
+                UiKit.dp(this@BrowserActivity, 82),
+                UiKit.dp(this@BrowserActivity, 122)
+            ).apply { rightMargin = UiKit.dp(this@BrowserActivity, 12) }
+            visibility = View.GONE
+        }
+        tmdbHeaderRow.addView(tmdbPosterView)
+
+        val tmdbMetaCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        tmdbTitleView = TextView(this).apply {
+            textSize = 17f
+            setTextColor(UiKit.TEXT_PRIMARY)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        tmdbScoreView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(UiKit.ACCENT_ORANGE)
+            setPadding(0, UiKit.dp(this@BrowserActivity, 5), 0, UiKit.dp(this@BrowserActivity, 4))
+        }
+        tmdbMetaCol.addView(tmdbTitleView)
+        tmdbMetaCol.addView(tmdbScoreView)
+        tmdbMetaCol.addView(TextView(this).apply {
+            text = "数据来源：TMDB"
+            textSize = 10f
+            setTextColor(UiKit.TEXT_MUTED)
+        })
+        tmdbHeaderRow.addView(tmdbMetaCol)
+        tmdbCardBox.addView(tmdbHeaderRow)
+
+        tmdbOverviewView = TextView(this).apply {
+            textSize = 13f
+            setLineSpacing(UiKit.dp(this@BrowserActivity, 3).toFloat(), 1f)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            maxLines = 6
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, UiKit.dp(this@BrowserActivity, 10), 0, 0)
+        }
+        tmdbCardBox.addView(tmdbOverviewView)
+        rightPane.addView(tmdbCardBox)
 
         detailTitle = TextView(this).apply {
             text = "文件详情"
-            textSize = 18f
+            textSize = 16f
             setTextColor(UiKit.TEXT_PRIMARY)
-            setPadding(0, 0, 0, UiKit.dp(this@BrowserActivity, 12))
+            setPadding(0, 0, 0, UiKit.dp(this@BrowserActivity, 8))
         }
         detailMeta = TextView(this).apply {
             text = "遥控器上下键浏览，确定键进入文件夹或直接播放。"
-            textSize = 14f
-            setLineSpacing(UiKit.dp(this@BrowserActivity, 5).toFloat(), 1f)
+            textSize = 13f
+            setLineSpacing(UiKit.dp(this@BrowserActivity, 4).toFloat(), 1f)
             setTextColor(UiKit.TEXT_SECONDARY)
         }
         rightPane.addView(detailTitle)
         rightPane.addView(detailMeta)
 
-        body.addView(rightPane)
+        rightScroll.addView(rightPane)
+        body.addView(rightScroll)
         root.addView(body)
         setContentView(root)
     }
@@ -194,6 +287,8 @@ class BrowserActivity : Activity() {
         statusText.setTextColor(UiKit.ACCENT_ORANGE)
         statusText.text = "正在读取目录..."
         progressMap = AppStore.getProgressMap(this)
+        cancelPendingTmdb()
+        tmdbCardBox.visibility = View.GONE
 
         Thread {
             try {
@@ -357,6 +452,11 @@ class BrowserActivity : Activity() {
     }
 
     private fun updateRightPane(entry: MediaEntry?) {
+        cancelPendingTmdb()
+        tmdbCardBox.visibility = View.GONE
+        tmdbPosterView.visibility = View.GONE
+        tmdbPosterView.setImageDrawable(null)
+
         if (entry == null) {
             detailTitle.text = "返回上一级"
             detailMeta.text = "按确定键或遥控器返回键回到上级目录。"
@@ -380,20 +480,86 @@ class BrowserActivity : Activity() {
         if (entry.lastModified > 0) {
             sb.append("修改时间：").append(dateFmt.format(Date(entry.lastModified))).append("\n")
         }
-        sb.append("来源：").append(if (shortcut.type == SourceType.SMB) "SMB 网络共享" else "本地 / U 盘").append("\n")
-        sb.append("路径：").append(entry.path).append("\n\n")
-        if (!entry.isDirectory) {
-            sb.append("按确定键播放（支持自绘字幕同步、音轨切换与自动连播下一集）。")
-        }
+        sb.append("来源：").append(shortcut.type.displayName).append("\n")
+        sb.append("路径：").append(entry.path)
         detailMeta.text = sb.toString()
+
+        // 按需防抖查询 TMDB：针对视频文件，以及命名带年份的电影文件夹（快速连按遥控器时不发请求）
+        val shouldLookup = !entry.isDirectory ||
+            (folderYearRegex.containsMatchIn(entry.name) && !MovieNameCleaner.isLikelySeries(entry.name))
+        if (shouldLookup && AppStore.effectiveTmdbApiKey(this).isNotBlank()) {
+            scheduleTmdbLookup(entry)
+        }
+    }
+
+    private fun cancelPendingTmdb() {
+        tmdbLookupGen.incrementAndGet()
+        pendingTmdbRunnable?.let { handler.removeCallbacks(it) }
+        pendingTmdbRunnable = null
+    }
+
+    private fun scheduleTmdbLookup(entry: MediaEntry) {
+        val gen = tmdbLookupGen.incrementAndGet()
+        val parentFolderName = currentPath.trim('/').substringAfterLast('/')
+        val task = Runnable {
+            Thread {
+                val info = TmdbClient.lookupMovie(
+                    context = applicationContext,
+                    fileName = entry.name,
+                    parentFolderName = if (entry.isDirectory) "" else parentFolderName
+                )
+                if (tmdbLookupGen.get() != gen || info == null || !info.matched || isFinishing) return@Thread
+
+                runOnUiThread {
+                    if (tmdbLookupGen.get() != gen || isFinishing) return@runOnUiThread
+                    bindTmdbCard(info)
+                }
+
+                if (info.posterPath.isNotBlank()) {
+                    val bmp = TmdbClient.loadPosterBitmap(applicationContext, info.posterPath)
+                    if (bmp != null && tmdbLookupGen.get() == gen && !isFinishing) {
+                        runOnUiThread {
+                            if (tmdbLookupGen.get() == gen && !isFinishing) {
+                                tmdbPosterView.setImageBitmap(bmp)
+                                tmdbPosterView.visibility = View.VISIBLE
+                            }
+                        }
+                    }
+                }
+            }.start()
+        }
+        pendingTmdbRunnable = task
+        handler.postDelayed(task, 420L)
+    }
+
+    private fun bindTmdbCard(info: TmdbMovieInfo) {
+        tmdbTitleView.text = if (info.originalTitle.isNotBlank() &&
+            !info.originalTitle.equals(info.title, ignoreCase = true)
+        ) {
+            "${info.title} (${info.originalTitle})"
+        } else {
+            info.title
+        }
+
+        val scoreParts = mutableListOf<String>()
+        if (info.year.isNotBlank()) scoreParts.add(info.year)
+        if (info.rating > 0.0) scoreParts.add(String.format(Locale.US, "★ %.1f", info.rating))
+        tmdbScoreView.text = scoreParts.joinToString("  ·  ").ifBlank { "电影" }
+
+        tmdbOverviewView.text = info.overview.ifBlank { "暂无中文简介。" }
+        tmdbCardBox.visibility = View.VISIBLE
     }
 
     private fun pinCurrentFolderToHome() {
         val pinnedName = when (shortcut.type) {
             SourceType.LOCAL -> File(currentPath).name.ifBlank { shortcut.name }
-            SourceType.SMB -> {
+            SourceType.SMB, SourceType.FTP -> {
                 val tail = currentPath.trim('/').substringAfterLast('/')
                 if (tail.isNotBlank()) tail else shortcut.host.ifBlank { shortcut.name }
+            }
+            SourceType.WEBDAV -> {
+                val tail = currentPath.trim('/').substringAfterLast('/')
+                if (tail.isNotBlank()) tail else shortcut.name
             }
         }
         val newShortcut = shortcut.copy(
@@ -403,7 +569,6 @@ class BrowserActivity : Activity() {
         )
         AppStore.addOrUpdateShortcut(this, newShortcut)
         Toast.makeText(this, "已保存并将「$pinnedName」钉到首页！", Toast.LENGTH_SHORT).show()
-        // 保存并钉到首页后自动回到首页
         finish()
     }
 
@@ -412,6 +577,15 @@ class BrowserActivity : Activity() {
             SourceType.LOCAL -> path
             SourceType.SMB -> {
                 val base = "//${shortcut.host}" + if (shortcut.share.isNotBlank()) "/${shortcut.share}" else ""
+                if (path.isBlank()) base else "$base/${path.trim('/')}"
+            }
+            SourceType.FTP -> {
+                val portPart = if (shortcut.port != 21 && shortcut.port > 0) ":${shortcut.port}" else ""
+                val base = "ftp://${shortcut.host}$portPart"
+                if (path.isBlank()) "$base/" else "$base/${path.trim('/')}"
+            }
+            SourceType.WEBDAV -> {
+                val base = shortcut.host.trimEnd('/')
                 if (path.isBlank()) base else "$base/${path.trim('/')}"
             }
         }
