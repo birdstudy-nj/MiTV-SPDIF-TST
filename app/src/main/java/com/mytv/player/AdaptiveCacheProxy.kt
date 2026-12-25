@@ -53,6 +53,7 @@ object AdaptiveCacheProxy {
         filePath: String,
         fileName: String,
         fileLength: Long,
+        sniffer: MkvLiveSubtitleSniffer? = null,
         onAlert: (String) -> Unit
     ): String {
         stopCurrentSession()
@@ -67,6 +68,7 @@ object AdaptiveCacheProxy {
             fileName = fileName,
             totalLength = fileLength,
             configuredUsbPath = settings.usbCachePath,
+            initialSniffer = sniffer,
             onAlert = onAlert
         )
         activeSession = session
@@ -77,6 +79,13 @@ object AdaptiveCacheProxy {
             "video.mkv"
         }
         return "http://127.0.0.1:$p/stream/$token/$encoded"
+    }
+
+    /**
+     * 头部解析完成后挂载 MKV 旁路字幕窃听器，并自动回放当前已缓冲的数据块
+     */
+    fun setLiveSubtitleSniffer(sniffer: MkvLiveSubtitleSniffer?, replayCached: Boolean = true) {
+        activeSession?.setSniffer(sniffer, replayCached)
     }
 
     fun stopCurrentSession() {
@@ -167,7 +176,6 @@ object AdaptiveCacheProxy {
 
             if (method == "HEAD") return
 
-            // MKV/MP4 尾部索引探针隔离：不冲毁主预读缓存窗口
             if (session.isTailProbe(rangeStart, contentLen)) {
                 session.serveTailDirectly(rangeStart, contentLen, output)
                 return
@@ -186,7 +194,6 @@ object AdaptiveCacheProxy {
             }
             output.flush()
         } catch (_: Exception) {
-            // MediaPlayer 拖动或停止时会主动断开本地 socket，属正常现象
         } finally {
             try { socket.close() } catch (_: Exception) {}
         }
@@ -205,7 +212,7 @@ object AdaptiveCacheProxy {
 
     private fun writeSimpleResponse(output: OutputStream, status: String, body: String) {
         val bytes = body.toByteArray(Charsets.UTF_8)
-        val header = "HTTP/1.1 $status\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        val header = "HTTP/1.1 $status\r\nContent-Length:${bytes.size}\r\nConnection: close\r\n\r\n"
         output.write(header.toByteArray(Charsets.US_ASCII))
         output.write(bytes)
         output.flush()
@@ -219,6 +226,7 @@ object AdaptiveCacheProxy {
         val fileName: String,
         val totalLength: Long,
         private val configuredUsbPath: String,
+        initialSniffer: MkvLiveSubtitleSniffer?,
         private val onAlert: (String) -> Unit
     ) {
         private val lock = Object()
@@ -227,6 +235,12 @@ object AdaptiveCacheProxy {
 
         private val totalChunks: Long = (totalLength + CHUNK_SIZE - 1) / CHUNK_SIZE
 
+        // 旁路字幕窃听（独立单线程顺序执行，绝不阻塞视频读取主链路）
+        @Volatile private var sniffer: MkvLiveSubtitleSniffer? = initialSniffer
+        private val snifferExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "ShellSubSniff").apply { isDaemon = true }
+        }
+
         // 缓存档位状态
         @Volatile private var tier: Int = 1
         @Volatile private var maxChunks: Int = 40 // 第1档默认 20MB 纯内存
@@ -234,14 +248,11 @@ object AdaptiveCacheProxy {
         @Volatile private var playbackStarted: Boolean = false
         @Volatile private var lastAlert: String = ""
 
-        // 读写游标
         @Volatile private var readChunkCursor: Long = 0L
         @Volatile private var lastReadOffset: Long = 0L
 
-        // 内存块存储（第1档/第2档）
         private val ramChunks = LinkedHashMap<Long, ByteArray>(64, 0.75f, false)
 
-        // 外接 U 盘循环文件存储（第3档，绝不写电视内置存储）
         private var usbFile: File? = null
         private var usbRaf: RandomAccessFile? = null
         private var usbSlotCount: Int = 600 // 300MB
@@ -249,17 +260,81 @@ object AdaptiveCacheProxy {
         private val usbChunkLen = HashMap<Long, Int>(600)
         private var nextFreeSlot: Int = 0
 
-        // 网速统计
         @Volatile private var speedBytesPerSec: Long = 0L
         private var speedWindowBytes: Long = 0L
         private var speedWindowStartMs: Long = System.currentTimeMillis()
 
-        // 尾部元数据小缓存（防止反复探针读尾）
         private val tailLock = Any()
         private var tailCacheStart: Long = -1L
         private var tailCacheBytes: ByteArray? = null
 
         fun isClosed(): Boolean = closed.get()
+
+        fun setSniffer(newSniffer: MkvLiveSubtitleSniffer?, replayCached: Boolean) {
+            sniffer = newSniffer
+            if (newSniffer != null && newSniffer.hasTargetTracks() && replayCached && !closed.get()) {
+                snifferExecutor.execute { replayCachedChunks(newSniffer) }
+            }
+        }
+
+        private fun feedSnifferAsync(chunkIdx: Long, data: ByteArray) {
+            val s = sniffer ?: return
+            if (!s.hasTargetTracks() || closed.get()) return
+            val offset = chunkIdx * CHUNK_SIZE
+            val copy = data.copyOf()
+            snifferExecutor.execute {
+                if (!closed.get() && sniffer === s) {
+                    try {
+                        s.onChunk(offset, copy)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+
+        private fun replayCachedChunks(target: MkvLiveSubtitleSniffer) {
+            try {
+                val ramSnap: List<Pair<Long, ByteArray>>
+                val usbSnap: List<Triple<Long, Int, Int>>
+                synchronized(lock) {
+                    if (tier == 3 && usbRaf != null) {
+                        ramSnap = emptyList()
+                        usbSnap = usbChunkToSlot.entries
+                            .sortedBy { it.key }
+                            .map { Triple(it.key, it.value, usbChunkLen[it.key] ?: 0) }
+                    } else {
+                        ramSnap = ramChunks.entries
+                            .sortedBy { it.key }
+                            .map { it.key to it.value.copyOf() }
+                        usbSnap = emptyList()
+                    }
+                }
+
+                for ((idx, bytes) in ramSnap) {
+                    if (closed.get() || sniffer !== target) return
+                    try { target.onChunk(idx * CHUNK_SIZE, bytes) } catch (_: Exception) {}
+                }
+
+                for ((idx, slot, len) in usbSnap) {
+                    if (closed.get() || sniffer !== target || len <= 0) return
+                    val buf = ByteArray(len)
+                    val ok = synchronized(diskLock) {
+                        val raf = usbRaf ?: return@synchronized false
+                        try {
+                            raf.seek(slot.toLong() * CHUNK_SIZE)
+                            raf.readFully(buf, 0, len)
+                            true
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                    if (ok) {
+                        try { target.onChunk(idx * CHUNK_SIZE, buf) } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
 
         fun isTailProbe(start: Long, length: Long): Boolean {
             if (totalLength < 16L * 1024 * 1024) return false
@@ -269,7 +344,6 @@ object AdaptiveCacheProxy {
         }
 
         fun serveTailDirectly(start: Long, length: Long, output: OutputStream) {
-            // 命中已有尾部缓存
             synchronized(tailLock) {
                 val cached = tailCacheBytes
                 if (cached != null && start >= tailCacheStart &&
@@ -282,7 +356,6 @@ object AdaptiveCacheProxy {
                 }
             }
 
-            // 一次性读入尾部块并缓存
             val fetchStart = maxOf(0L, totalLength - 2L * 1024 * 1024).coerceAtMost(start)
             val fetchLen = (totalLength - fetchStart).coerceAtMost(4L * 1024 * 1024).toInt()
             var stream: RandomAccessStream? = null
@@ -365,8 +438,8 @@ object AdaptiveCacheProxy {
                         consecutiveErrors = 0
                         val finalData = if (readTotal == expectedLen) buf else buf.copyOf(readTotal)
                         storeChunk(targetChunk, finalData)
+                        feedSnifferAsync(targetChunk, finalData)
                     } catch (e: Exception) {
-                        // VPN 抖动或闪断：关闭坏连接，后台静默重连，绝不中断已缓存数据的播放
                         try { stream?.close() } catch (_: Exception) {}
                         stream = null
                         streamPos = -1L
@@ -430,7 +503,6 @@ object AdaptiveCacheProxy {
             if (nextFreeSlot < usbSlotCount) {
                 return nextFreeSlot++
             }
-            // 淘汰距离当前播放点最远的旧槽位（优先淘汰已播过的）
             val victim = pickEvictionCandidateLocked(usbChunkToSlot.keys)
             val slot = usbChunkToSlot.remove(victim) ?: 0
             usbChunkLen.remove(victim)
@@ -438,7 +510,7 @@ object AdaptiveCacheProxy {
         }
 
         private fun evictIfNeededLocked() {
-            val keepBehind = 4L // 保留约 2MB 后向窗口
+            val keepBehind = 4L
             if (tier == 3 && usbRaf != null) {
                 while (usbChunkToSlot.size >= usbSlotCount) {
                     val victim = pickEvictionCandidateLocked(usbChunkToSlot.keys)
@@ -464,7 +536,6 @@ object AdaptiveCacheProxy {
             var bestKey = keys.first()
             var bestScore = Long.MIN_VALUE
             for (k in keys) {
-                // 已经播过越久的块得分越高，优先淘汰
                 val score = if (k < readChunkCursor) {
                     1_000_000L + (readChunkCursor - k)
                 } else {
@@ -530,7 +601,6 @@ object AdaptiveCacheProxy {
                     return toCopy
                 }
 
-                // 尚未到达：等待预读线程，超过 600ms 视为网络卡顿，自动触发缓存升档
                 val waited = System.currentTimeMillis() - waitStart
                 if (playbackStarted && !stalledNotified && waited >= 600) {
                     stalledNotified = true
@@ -548,14 +618,12 @@ object AdaptiveCacheProxy {
         fun triggerStallUpgrade(reason: String) {
             synchronized(lock) {
                 val now = System.currentTimeMillis()
-                // 两次升档之间保留 15 秒观察窗口，避免瞬间连跳两档
                 if (now - lastUpgradeTimeMs < 15_000) return
 
                 if (tier == 1) {
                     val rt = Runtime.getRuntime()
                     val used = rt.totalMemory() - rt.freeMemory()
                     val avail = (rt.maxMemory() - used).coerceAtLeast(0L)
-                    // 仅占用剩余安全堆内存的 45%，封顶 128MB、保底 48MB，防 Android 6 OOM
                     val targetBytes = (avail * 45 / 100).coerceIn(48L * 1024 * 1024, 128L * 1024 * 1024)
                     val newChunks = (targetBytes / CHUNK_SIZE).toInt().coerceAtLeast(96)
                     tier = 2
@@ -597,12 +665,11 @@ object AdaptiveCacheProxy {
                     usbFile = f
                     usbRaf = raf
                 }
-                usbSlotCount = 600 // 600 * 512KB = 300MB
+                usbSlotCount = 600 // 300MB
                 nextFreeSlot = 0
                 usbChunkToSlot.clear()
                 usbChunkLen.clear()
 
-                // 将当前内存池中尚未播出的块无缝迁移至 U 盘槽位
                 val snapshot = ramChunks.entries.toList()
                 ramChunks.clear()
                 for ((idx, bytes) in snapshot) {
@@ -671,6 +738,8 @@ object AdaptiveCacheProxy {
 
         fun close() {
             if (!closed.compareAndSet(false, true)) return
+            sniffer = null
+            snifferExecutor.shutdownNow()
             synchronized(lock) {
                 ramChunks.clear()
                 usbChunkToSlot.clear()
