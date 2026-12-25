@@ -402,7 +402,9 @@ class BrowserActivity : Activity() {
             path = currentPath
         )
         AppStore.addOrUpdateShortcut(this, newShortcut)
-        Toast.makeText(this, "已保存并将「$pinnedName」钉到首页！", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "已保存并将「$pinnedName」钉到首页！", Toast.LENGTH_SHORT).show()
+        // 保存并钉到首页后自动回到首页
+        finish()
     }
 
     private fun formatBreadcrumb(path: String): String {
