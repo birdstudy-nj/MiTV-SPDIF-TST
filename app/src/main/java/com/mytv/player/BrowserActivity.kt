@@ -309,11 +309,7 @@ class BrowserActivity : Activity() {
                     currentVideos.addAll(files)
 
                     statusText.setTextColor(UiKit.TEXT_SECONDARY)
-                    statusText.text = if (shortcut.type == SourceType.FTP && dirs.isEmpty() && files.isEmpty() && FtpMediaSource.lastDiag.isNotBlank()) {
-                        "共 0 个文件夹，0 个视频 | ${FtpMediaSource.lastDiag}"
-                    } else {
-                        "共 ${dirs.size} 个文件夹，${files.size} 个视频"
-                    }
+                    statusText.text = "共 ${dirs.size} 个文件夹，${files.size} 个视频"
                     bindList()
                 }
             } catch (e: Exception) {
