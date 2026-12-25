@@ -1,8 +1,15 @@
 package com.mytv.player
 
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
@@ -141,9 +148,6 @@ object UiKit {
         }
     }
 
-    /**
-     * 三色进度条：深灰底槽 / 浅灰白已缓存(secondaryProgress) / 亮蓝已播放(progress)
-     */
     fun createThreeColorSeekDrawable(context: Context): LayerDrawable {
         val bg = roundedBg(context, Color.parseColor("#3B4252"), 4)
         val secondary = ClipDrawable(
@@ -160,6 +164,133 @@ object UiKit {
             setId(0, android.R.id.background)
             setId(1, android.R.id.secondaryProgress)
             setId(2, android.R.id.progress)
+        }
+    }
+
+    // ==================== 纯矢量 Canvas 图标（彻底兼容 Android 6 无 Emoji 字库） ====================
+
+    fun createFolderIcon(context: Context, sizeDp: Int = 22): Drawable {
+        val px = dp(context, sizeDp)
+        return object : Drawable() {
+            private val tabPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E69500") }
+            private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFCA28") }
+
+            override fun getIntrinsicWidth(): Int = px
+            override fun getIntrinsicHeight(): Int = px
+
+            override fun draw(canvas: Canvas) {
+                val b = bounds
+                val w = b.width().toFloat()
+                val h = b.height().toFloat()
+                val l = b.left.toFloat()
+                val t = b.top.toFloat()
+                val r = w * 0.10f
+
+                // 顶部文件夹标签
+                val tabRect = RectF(l + w * 0.06f, t + h * 0.16f, l + w * 0.48f, t + h * 0.42f)
+                canvas.drawRoundRect(tabRect, r, r, tabPaint)
+
+                // 文件夹主体
+                val bodyRect = RectF(l + w * 0.06f, t + h * 0.28f, l + w * 0.94f, t + h * 0.86f)
+                canvas.drawRoundRect(bodyRect, r, r, bodyPaint)
+            }
+
+            override fun setAlpha(alpha: Int) {
+                tabPaint.alpha = alpha
+                bodyPaint.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: ColorFilter?) {
+                tabPaint.colorFilter = colorFilter
+                bodyPaint.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    fun createVideoIcon(context: Context, sizeDp: Int = 22): Drawable {
+        val px = dp(context, sizeDp)
+        return object : Drawable() {
+            private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2979FF") }
+            private val playPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+
+            override fun getIntrinsicWidth(): Int = px
+            override fun getIntrinsicHeight(): Int = px
+
+            override fun draw(canvas: Canvas) {
+                val b = bounds
+                val w = b.width().toFloat()
+                val h = b.height().toFloat()
+                val l = b.left.toFloat()
+                val t = b.top.toFloat()
+
+                val rect = RectF(l + w * 0.08f, t + h * 0.14f, l + w * 0.92f, t + h * 0.86f)
+                canvas.drawRoundRect(rect, w * 0.16f, w * 0.16f, bgPaint)
+
+                val path = Path().apply {
+                    moveTo(l + w * 0.40f, t + h * 0.32f)
+                    lineTo(l + w * 0.70f, t + h * 0.50f)
+                    lineTo(l + w * 0.40f, t + h * 0.68f)
+                    close()
+                }
+                canvas.drawPath(path, playPaint)
+            }
+
+            override fun setAlpha(alpha: Int) {
+                bgPaint.alpha = alpha
+                playPaint.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: ColorFilter?) {
+                bgPaint.colorFilter = colorFilter
+                playPaint.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    fun createBackIcon(context: Context, sizeDp: Int = 22): Drawable {
+        val px = dp(context, sizeDp)
+        return object : Drawable() {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#9AA4B2")
+                style = Paint.Style.STROKE
+                strokeWidth = (px * 0.11f).coerceAtLeast(2f)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+
+            override fun getIntrinsicWidth(): Int = px
+            override fun getIntrinsicHeight(): Int = px
+
+            override fun draw(canvas: Canvas) {
+                val b = bounds
+                val w = b.width().toFloat()
+                val h = b.height().toFloat()
+                val l = b.left.toFloat()
+                val t = b.top.toFloat()
+
+                val path = Path().apply {
+                    // 箭头
+                    moveTo(l + w * 0.42f, t + h * 0.24f)
+                    lineTo(l + w * 0.20f, t + h * 0.44f)
+                    lineTo(l + w * 0.42f, t + h * 0.64f)
+                    // 折线回转
+                    moveTo(l + w * 0.22f, t + h * 0.44f)
+                    lineTo(l + w * 0.72f, t + h * 0.44f)
+                    lineTo(l + w * 0.72f, t + h * 0.76f)
+                }
+                canvas.drawPath(path, paint)
+            }
+
+            override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+            override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
         }
     }
 }
