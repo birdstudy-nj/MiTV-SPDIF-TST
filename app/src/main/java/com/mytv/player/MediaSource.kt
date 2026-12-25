@@ -3,21 +3,47 @@ package com.mytv.player
 import android.content.Context
 import android.os.Environment
 import android.os.StatFs
+import android.util.Xml
 import jcifs.CIFSContext
 import jcifs.config.PropertyConfiguration
 import jcifs.context.BaseContext
 import jcifs.smb.NtlmPasswordAuthenticator
 import jcifs.smb.SmbAuthException
 import jcifs.smb.SmbFile
+import okhttp3.Credentials
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.apache.commons.net.ftp.FTP
+import org.apache.commons.net.ftp.FTPClient
+import org.apache.commons.net.ftp.FTPFile
+import org.apache.commons.net.ftp.FTPReply
+import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.io.RandomAccessFile
+import java.io.StringReader
 import java.net.ConnectException
 import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.Properties
+import java.util.TimeZone
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 interface RandomAccessStream : Closeable {
     fun length(): Long
@@ -33,11 +59,41 @@ interface MediaSource {
     fun readSmallFile(path: String, maxBytes: Int = 8 * 1024 * 1024): ByteArray
 }
 
+data class SourceTestResult(
+    val success: Boolean,
+    val negotiatedDialect: SmbDialect? = null,
+    val message: String,
+    val shares: List<String> = emptyList()
+)
+
+object MediaSourceFactory {
+    fun create(shortcut: ShortcutItem): MediaSource {
+        return when (shortcut.type) {
+            SourceType.LOCAL -> LocalMediaSource()
+            SourceType.SMB -> SmbMediaSource(shortcut)
+            SourceType.FTP -> FtpMediaSource(shortcut)
+            SourceType.WEBDAV -> WebDavMediaSource(shortcut)
+        }
+    }
+
+    fun testConnection(shortcut: ShortcutItem): SourceTestResult {
+        return when (shortcut.type) {
+            SourceType.SMB -> SmbMediaSource.testConnection(shortcut)
+            SourceType.FTP -> FtpMediaSource.testConnection(shortcut)
+            SourceType.WEBDAV -> WebDavMediaSource.testConnection(shortcut)
+            SourceType.LOCAL -> {
+                val ok = File(shortcut.path).let { it.exists() && it.canRead() }
+                SourceTestResult(ok, null, if (ok) "本地目录可访问" else "目录不存在或无权限")
+            }
+        }
+    }
+}
+
 object MediaPathHelper {
     fun parentDir(type: SourceType, filePath: String): String {
         return when (type) {
             SourceType.LOCAL -> File(filePath).parent ?: ""
-            SourceType.SMB -> {
+            SourceType.SMB, SourceType.FTP, SourceType.WEBDAV -> {
                 val clean = filePath.trim('/')
                 val slash = clean.lastIndexOf('/')
                 if (slash > 0) clean.substring(0, slash) else ""
@@ -45,13 +101,6 @@ object MediaPathHelper {
         }
     }
 }
-
-data class SmbTestResult(
-    val success: Boolean,
-    val negotiatedDialect: SmbDialect?,
-    val message: String,
-    val shares: List<String> = emptyList()
-)
 
 object StorageHelper {
     data class StorageRoot(
@@ -190,6 +239,8 @@ object StorageHelper {
     }
 }
 
+// ==================== 本地 / U 盘驱动 ====================
+
 class LocalMediaSource : MediaSource {
     override fun listDirectory(path: String): List<MediaEntry> {
         val dir = File(path)
@@ -253,6 +304,8 @@ class LocalMediaSource : MediaSource {
         }
     }
 }
+
+// ==================== SMB 3.0 / 2.0 / 1.0 自动探测驱动 ====================
 
 class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
 
@@ -454,9 +507,9 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
             return false
         }
 
-        fun testConnection(config: ShortcutItem): SmbTestResult {
+        fun testConnection(config: ShortcutItem): SourceTestResult {
             if (config.host.isBlank()) {
-                return SmbTestResult(false, null, "请填写服务器 IP 或主机名")
+                return SourceTestResult(false, null, "请填写服务器 IP 或主机名")
             }
             val tryOrder = listOf(SmbDialect.SMB3, SmbDialect.SMB2, SmbDialect.SMB1)
             val errors = mutableListOf<String>()
@@ -469,22 +522,584 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
                     val shares = if (config.share.isBlank() && config.path.isBlank()) {
                         entries.filter { it.isDirectory }.map { it.name }
                     } else emptyList()
-                    return SmbTestResult(
+                    return SourceTestResult(
                         success = true,
                         negotiatedDialect = dialect,
                         message = "连接成功 · 已自动探测为 ${dialect.label}（共 ${entries.size} 项）",
                         shares = shares
                     )
                 } catch (e: SmbAuthException) {
-                    return SmbTestResult(false, null, "认证失败：账号或密码不正确")
+                    return SourceTestResult(false, null, "认证失败：账号或密码不正确")
                 } catch (e: Exception) {
                     if (isNetworkUnreachable(e)) {
-                        return SmbTestResult(false, null, "网络不通或端口超时：请检查 IP、端口或 VPN 是否在线")
+                        return SourceTestResult(false, null, "网络不通或端口超时：请检查 IP、端口或 VPN 是否在线")
                     }
                     errors.add("${dialect.name}: ${e.message ?: e.javaClass.simpleName}")
                 }
             }
-            return SmbTestResult(false, null, "SMB 3.0/2.0/1.0 均探测失败：${errors.lastOrNull() ?: "未知错误"}")
+            return SourceTestResult(false, null, "SMB 3.0/2.0/1.0 均探测失败：${errors.lastOrNull() ?: "未知错误"}")
+        }
+    }
+}
+
+// ==================== FTP 驱动（UTF-8 / 被动模式 / 断点定位） ====================
+
+class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
+
+    private fun openClient(): FTPClient {
+        val ftp = FTPClient()
+        ftp.controlEncoding = "UTF-8"
+        ftp.connectTimeout = 6000
+        ftp.defaultTimeout = 12000
+        val p = if (config.port > 0) config.port else 21
+        ftp.connect(config.host.trim(), p)
+        if (!FTPReply.isPositiveCompletion(ftp.replyCode)) {
+            ftp.disconnect()
+            throw IOException("FTP 服务器拒绝连接 (${ftp.replyCode})")
+        }
+        ftp.soTimeout = 15000
+        val user = config.username.ifBlank { "anonymous" }
+        val pass = if (config.username.isBlank()) "anonymous@" else config.password
+        if (!ftp.login(user, pass)) {
+            ftp.disconnect()
+            throw IOException("FTP 登录认证失败：请检查用户名或密码")
+        }
+        ftp.enterLocalPassiveMode()
+        ftp.setFileType(FTP.BINARY_FILE_TYPE)
+        try {
+            ftp.sendCommand("OPTS UTF8 ON")
+        } catch (_: Exception) {
+        }
+        return ftp
+    }
+
+    private fun remotePath(path: String): String {
+        val clean = path.trim('/')
+        return if (clean.isEmpty()) "/" else "/$clean"
+    }
+
+    private fun listRawFiles(ftp: FTPClient, dir: String): Array<FTPFile> {
+        val mlsd = try {
+            ftp.mlistDir(dir)
+        } catch (_: Exception) {
+            null
+        }
+        if (mlsd != null && mlsd.isNotEmpty()) return mlsd
+        return ftp.listFiles(dir) ?: emptyArray()
+    }
+
+    private fun <T> withClient(block: (FTPClient) -> T): T {
+        val ftp = openClient()
+        return try {
+            block(ftp)
+        } finally {
+            try { if (ftp.isConnected) ftp.logout() } catch (_: Exception) {}
+            try { if (ftp.isConnected) ftp.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    override fun listDirectory(path: String): List<MediaEntry> {
+        return withClient { ftp ->
+            val dir = remotePath(path)
+            val files = listRawFiles(ftp, dir)
+            val subBases = files
+                .filter { it != null && !it.isDirectory && MediaFormats.isSubtitle(it.name) }
+                .map { MediaFormats.baseNameOf(it.name).lowercase(Locale.ROOT) }
+                .toSet()
+
+            val baseRel = path.trim('/')
+            val out = mutableListOf<MediaEntry>()
+            for (f in files) {
+                if (f == null) continue
+                val name = f.name?.trimEnd('/') ?: continue
+                if (name.isEmpty() || name == "." || name == ".." || name.startsWith(".")) continue
+                val rel = if (baseRel.isEmpty()) name else "$baseRel/$name"
+                val mtime = f.timestamp?.timeInMillis ?: 0L
+                if (f.isDirectory) {
+                    out.add(MediaEntry(name, rel, true, 0L, mtime))
+                } else if (MediaFormats.isVideo(name)) {
+                    val base = MediaFormats.baseNameOf(name).lowercase(Locale.ROOT)
+                    val hasSub = subBases.any { it == base || it.startsWith("$base.") }
+                    out.add(MediaEntry(name, rel, false, f.size.coerceAtLeast(0L), mtime, hasSub))
+                }
+            }
+            out
+        }
+    }
+
+    override fun listSubtitles(dirPath: String): List<MediaEntry> {
+        return try {
+            withClient { ftp ->
+                val files = listRawFiles(ftp, remotePath(dirPath))
+                val baseRel = dirPath.trim('/')
+                files.filter { it != null && !it.isDirectory && !it.name.startsWith(".") && MediaFormats.isSubtitle(it.name) }
+                    .map { f ->
+                        val rel = if (baseRel.isEmpty()) f.name else "$baseRel/${f.name}"
+                        MediaEntry(f.name, rel, false, f.size.coerceAtLeast(0L), f.timestamp?.timeInMillis ?: 0L)
+                    }
+                    .sortedWith(compareBy(NaturalOrderComparator) { it.name })
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    override fun getFileLength(path: String): Long {
+        return withClient { ftp ->
+            val rp = remotePath(path)
+            val m = try { ftp.mlistFile(rp)?.size } catch (_: Exception) { null }
+            if (m != null && m > 0L) return@withClient m
+            val sz = try { ftp.getSize(rp)?.toLongOrNull() } catch (_: Exception) { null }
+            if (sz != null && sz > 0L) return@withClient sz
+            val arr = try { ftp.listFiles(rp) } catch (_: Exception) { null }
+            arr?.firstOrNull()?.size?.coerceAtLeast(0L) ?: 0L
+        }
+    }
+
+    override fun openRandomAccess(path: String): RandomAccessStream {
+        val totalLen = getFileLength(path)
+        val rp = remotePath(path)
+        return object : RandomAccessStream {
+            private var client: FTPClient? = null
+            private var ins: InputStream? = null
+            private var cursor: Long = 0L
+            private var streamPos: Long = -1L
+
+            override fun length(): Long = totalLen
+
+            override fun seek(position: Long) {
+                cursor = position.coerceAtLeast(0L)
+            }
+
+            private fun ensureStream() {
+                if (ins != null && streamPos == cursor) return
+                closeStreamOnly()
+                val ftp = openClient()
+                if (cursor > 0L) ftp.restartOffset = cursor
+                val s = ftp.retrieveFileStream(rp)
+                    ?: run {
+                        val reply = ftp.replyString ?: "无法打开文件流"
+                        try { ftp.disconnect() } catch (_: Exception) {}
+                        throw IOException("FTP 打开视频流失败：$reply")
+                    }
+                client = ftp
+                ins = s
+                streamPos = cursor
+            }
+
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                ensureStream()
+                val n = ins!!.read(buffer, offset, length)
+                if (n > 0) {
+                    cursor += n
+                    streamPos += n
+                }
+                return n
+            }
+
+            private fun closeStreamOnly() {
+                try { ins?.close() } catch (_: Exception) {}
+                ins = null
+                try { client?.disconnect() } catch (_: Exception) {}
+                client = null
+                streamPos = -1L
+            }
+
+            override fun close() = closeStreamOnly()
+        }
+    }
+
+    override fun readSmallFile(path: String, maxBytes: Int): ByteArray {
+        return withClient { ftp ->
+            val baos = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            val s = ftp.retrieveFileStream(remotePath(path))
+                ?: throw IOException("无法读取 FTP 文件：${ftp.replyString}")
+            s.use { ins ->
+                while (total < maxBytes) {
+                    val n = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
+                    if (n <= 0) break
+                    baos.write(buf, 0, n)
+                    total += n
+                }
+            }
+            baos.toByteArray()
+        }
+    }
+
+    companion object {
+        fun testConnection(config: ShortcutItem): SourceTestResult {
+            if (config.host.isBlank()) {
+                return SourceTestResult(false, null, "请填写 FTP 服务器 IP 或主机名")
+            }
+            return try {
+                val entries = FtpMediaSource(config).listDirectory(config.path)
+                SourceTestResult(true, null, "FTP 连接成功（共 ${entries.size} 项）")
+            } catch (e: Exception) {
+                SourceTestResult(false, null, "FTP 连接失败：${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+}
+
+// ==================== WebDAV 驱动（兼容 Alist / NAS / 自签名 HTTPS） ====================
+
+class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
+
+    private val baseUrl: String = normalizeBaseUrl(config.host)
+    private val basePathDecoded: String = extractDecodedPath(baseUrl).trimEnd('/')
+    private val authHeader: String? = if (config.username.isNotBlank()) {
+        Credentials.basic(config.username, config.password, Charsets.UTF_8)
+    } else null
+
+    private fun buildUrl(relativePath: String, isDir: Boolean): String {
+        val clean = relativePath.trim('/')
+        if (clean.isEmpty()) return if (isDir) "$baseUrl/" else baseUrl
+        val encoded = clean.split("/")
+            .filter { it.isNotEmpty() }
+            .joinToString("/") { seg ->
+                URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
+            }
+        return if (isDir) "$baseUrl/$encoded/" else "$baseUrl/$encoded"
+    }
+
+    private fun reqBuilder(url: String): Request.Builder {
+        val b = Request.Builder().url(url)
+        if (authHeader != null) b.header("Authorization", authHeader)
+        return b
+    }
+
+    private data class DavItem(
+        val name: String,
+        val relPath: String,
+        val isDir: Boolean,
+        val size: Long,
+        val lastModified: Long
+    )
+
+    private fun propfind(relativePath: String): List<DavItem> {
+        val url = buildUrl(relativePath, true)
+        val body = """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:allprop/></d:propfind>"""
+            .toRequestBody("application/xml; charset=utf-8".toMediaType())
+
+        val req = reqBuilder(url)
+            .method("PROPFIND", body)
+            .header("Depth", "1")
+            .build()
+
+        val xmlText = sharedClient.newCall(req).execute().use { resp ->
+            when (resp.code) {
+                401, 403 -> throw IOException("WebDAV 认证失败 (${resp.code})：请检查账号密码")
+                404 -> throw IOException("WebDAV 目录不存在 (404)")
+            }
+            if (resp.code !in 200..299) {
+                throw IOException("WebDAV 请求失败 (HTTP ${resp.code})")
+            }
+            resp.body?.string() ?: ""
+        }
+
+        val currentFullDecoded = listOf(basePathDecoded, relativePath.trim('/'))
+            .filter { it.isNotBlank() }
+            .joinToString("/")
+            .trim('/')
+
+        return parsePropfindXml(xmlText, currentFullDecoded)
+    }
+
+    private fun parsePropfindXml(xmlText: String, currentFullDecoded: String): List<DavItem> {
+        val parser = Xml.newPullParser()
+        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
+        parser.setInput(StringReader(xmlText))
+
+        val items = mutableListOf<DavItem>()
+        var inResponse = false
+        var inResourceType = false
+        var curHref = ""
+        var curIsDir = false
+        var curSize = 0L
+        var curModified = 0L
+        var curTag = ""
+
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    val name = parser.name?.lowercase(Locale.ROOT) ?: ""
+                    curTag = name
+                    when (name) {
+                        "response" -> {
+                            inResponse = true
+                            curHref = ""
+                            curIsDir = false
+                            curSize = 0L
+                            curModified = 0L
+                        }
+                        "resourcetype" -> if (inResponse) inResourceType = true
+                        "collection" -> if (inResponse && inResourceType) curIsDir = true
+                    }
+                }
+                XmlPullParser.TEXT -> {
+                    if (inResponse) {
+                        val txt = parser.text?.trim() ?: ""
+                        if (txt.isNotEmpty()) {
+                            when (curTag) {
+                                "href" -> curHref += txt
+                                "getcontentlength" -> curSize = txt.toLongOrNull() ?: curSize
+                                "getlastmodified" -> curModified = parseHttpDate(txt)
+                            }
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    val name = parser.name?.lowercase(Locale.ROOT) ?: ""
+                    curTag = ""
+                    when (name) {
+                        "resourcetype" -> inResourceType = false
+                        "response" -> {
+                            inResponse = false
+                            if (curHref.isNotBlank()) {
+                                val decodedFull = extractDecodedPath(curHref).trim('/')
+                                if (decodedFull != currentFullDecoded) {
+                                    val basePrefix = basePathDecoded.trim('/')
+                                    val rel = when {
+                                        basePrefix.isEmpty() -> decodedFull
+                                        decodedFull.startsWith("$basePrefix/") -> decodedFull.removePrefix("$basePrefix/")
+                                        decodedFull == basePrefix -> ""
+                                        else -> decodedFull
+                                    }.trim('/')
+                                    val leafName = rel.substringAfterLast('/')
+                                    if (leafName.isNotBlank() && !leafName.startsWith(".")) {
+                                        val isDirectory = curIsDir || curHref.endsWith("/")
+                                        items.add(DavItem(leafName, rel, isDirectory, curSize, curModified))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            event = parser.next()
+        }
+        return items
+    }
+
+    override fun listDirectory(path: String): List<MediaEntry> {
+        val raw = propfind(path)
+        val subBases = raw
+            .filter { !it.isDir && MediaFormats.isSubtitle(it.name) }
+            .map { MediaFormats.baseNameOf(it.name).lowercase(Locale.ROOT) }
+            .toSet()
+
+        val out = mutableListOf<MediaEntry>()
+        for (item in raw) {
+            if (item.isDir) {
+                out.add(MediaEntry(item.name, item.relPath, true, 0L, item.lastModified))
+            } else if (MediaFormats.isVideo(item.name)) {
+                val base = MediaFormats.baseNameOf(item.name).lowercase(Locale.ROOT)
+                val hasSub = subBases.any { it == base || it.startsWith("$base.") }
+                out.add(MediaEntry(item.name, item.relPath, false, item.size, item.lastModified, hasSub))
+            }
+        }
+        return out
+    }
+
+    override fun listSubtitles(dirPath: String): List<MediaEntry> {
+        return try {
+            propfind(dirPath)
+                .filter { !it.isDir && MediaFormats.isSubtitle(it.name) }
+                .map { MediaEntry(it.name, it.relPath, false, it.size, it.lastModified) }
+                .sortedWith(compareBy(NaturalOrderComparator) { it.name })
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    override fun getFileLength(path: String): Long {
+        val url = buildUrl(path, false)
+        // 先试 HEAD，若服务器屏蔽 HEAD 再试 Range: bytes=0-0
+        val headReq = reqBuilder(url).head().build()
+        try {
+            sharedClient.newCall(headReq).execute().use { resp ->
+                val len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                if (resp.isSuccessful && len > 0L) return len
+            }
+        } catch (_: Exception) {
+        }
+
+        val probeReq = reqBuilder(url).header("Range", "bytes=0-0").get().build()
+        sharedClient.newCall(probeReq).execute().use { resp ->
+            val cr = resp.header("Content-Range")
+            val total = cr?.substringAfterLast("/")?.toLongOrNull()
+            if (total != null && total > 0L) return total
+            return resp.header("Content-Length")?.toLongOrNull() ?: 0L
+        }
+    }
+
+    override fun openRandomAccess(path: String): RandomAccessStream {
+        val totalLen = getFileLength(path)
+        val url = buildUrl(path, false)
+        return object : RandomAccessStream {
+            private var activeResp: Response? = null
+            private var ins: InputStream? = null
+            private var cursor: Long = 0L
+            private var streamPos: Long = -1L
+
+            override fun length(): Long = totalLen
+
+            override fun seek(position: Long) {
+                cursor = position.coerceAtLeast(0L)
+            }
+
+            private fun ensureStream() {
+                if (ins != null && streamPos == cursor) return
+                closeStreamOnly()
+                val req = reqBuilder(url)
+                    .header("Range", "bytes=$cursor-")
+                    .get()
+                    .build()
+                val resp = sharedClient.newCall(req).execute()
+                if (!resp.isSuccessful && resp.code != 206) {
+                    val code = resp.code
+                    resp.close()
+                    throw IOException("WebDAV 读取流失败 (HTTP $code)")
+                }
+                val body = resp.body ?: run {
+                    resp.close()
+                    throw IOException("WebDAV 响应体为空")
+                }
+                activeResp = resp
+                ins = body.byteStream()
+                // 若部分网盘忽略 Range 返回 200 全文，则快进丢弃前缀
+                if (resp.code == 200 && cursor > 0L) {
+                    var rem = cursor
+                    val skipBuf = ByteArray(16 * 1024)
+                    while (rem > 0L) {
+                        val n = ins!!.read(skipBuf, 0, minOf(skipBuf.size.toLong(), rem).toInt())
+                        if (n <= 0) break
+                        rem -= n
+                    }
+                }
+                streamPos = cursor
+            }
+
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                ensureStream()
+                val n = ins!!.read(buffer, offset, length)
+                if (n > 0) {
+                    cursor += n
+                    streamPos += n
+                }
+                return n
+            }
+
+            private fun closeStreamOnly() {
+                try { ins?.close() } catch (_: Exception) {}
+                ins = null
+                try { activeResp?.close() } catch (_: Exception) {}
+                activeResp = null
+                streamPos = -1L
+            }
+
+            override fun close() = closeStreamOnly()
+        }
+    }
+
+    override fun readSmallFile(path: String, maxBytes: Int): ByteArray {
+        val req = reqBuilder(buildUrl(path, false)).get().build()
+        sharedClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IOException("WebDAV 下载失败 (HTTP ${resp.code})")
+            val stream = resp.body?.byteStream() ?: return ByteArray(0)
+            val baos = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (total < maxBytes) {
+                val n = stream.read(buf, 0, minOf(buf.size, maxBytes - total))
+                if (n <= 0) break
+                baos.write(buf, 0, n)
+                total += n
+            }
+            return baos.toByteArray()
+        }
+    }
+
+    companion object {
+        // 兼容家庭 NAS / Alist 常见的自签名 HTTPS 证书
+        private val sharedClient: OkHttpClient by lazy {
+            val builder = OkHttpClient.Builder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .followRedirects(true)
+            try {
+                val trustAll = object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+                    override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                }
+                val sc = SSLContext.getInstance("TLS")
+                sc.init(null, arrayOf<TrustManager>(trustAll), SecureRandom())
+                builder.sslSocketFactory(sc.socketFactory, trustAll)
+                builder.hostnameVerifier { _, _ -> true }
+            } catch (_: Exception) {
+            }
+            builder.build()
+        }
+
+        fun normalizeBaseUrl(raw: String): String {
+            val trimmed = raw.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return ""
+            return if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+                trimmed
+            } else {
+                "http://$trimmed"
+            }
+        }
+
+        private fun extractDecodedPath(urlOrPath: String): String {
+            val rawPath = try {
+                if (urlOrPath.startsWith("http://", true) || urlOrPath.startsWith("https://", true)) {
+                    URI.create(urlOrPath).rawPath ?: ""
+                } else {
+                    urlOrPath.substringBefore("?")
+                }
+            } catch (_: Exception) {
+                urlOrPath.substringAfter("://", urlOrPath).substringAfter("/", "").let { "/$it" }
+            }
+            return try {
+                // 先转义字面 + 号，避免 URLDecoder 将电影名里的 + 误转为空格
+                URLDecoder.decode(rawPath.replace("+", "%2B"), "UTF-8")
+            } catch (_: Exception) {
+                rawPath
+            }
+        }
+
+        private fun parseHttpDate(raw: String): Long {
+            val patterns = listOf(
+                "EEE, dd MMM yyyy HH:mm:ss zzz",
+                "yyyy-MM-dd'T'HH:mm:ss'Z'"
+            )
+            for (p in patterns) {
+                try {
+                    val fmt = SimpleDateFormat(p, Locale.US)
+                    fmt.timeZone = TimeZone.getTimeZone("GMT")
+                    val d = fmt.parse(raw)
+                    if (d != null) return d.time
+                } catch (_: Exception) {
+                }
+            }
+            return 0L
+        }
+
+        fun testConnection(config: ShortcutItem): SourceTestResult {
+            if (config.host.isBlank()) {
+                return SourceTestResult(false, null, "请填写 WebDAV 服务地址（如 http://192.168.1.9:5244/dav）")
+            }
+            return try {
+                val entries = WebDavMediaSource(config).listDirectory(config.path)
+                SourceTestResult(true, null, "WebDAV 连接成功（共 ${entries.size} 项）")
+            } catch (e: Exception) {
+                SourceTestResult(false, null, "WebDAV 连接失败：${e.message ?: e.javaClass.simpleName}")
+            }
         }
     }
 }
