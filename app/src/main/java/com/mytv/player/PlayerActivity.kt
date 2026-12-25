@@ -1,7 +1,7 @@
 package com.mytv.player
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.content.Context
 import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.AudioManager
@@ -35,12 +35,32 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
+    private enum class PanelMode {
+        NONE,
+        SUB_TRACK,
+        SUB_SYNC,
+        SUB_STYLE,
+        AUDIO,
+        RATIO,
+        EPISODE
+    }
+
     private data class AudioTrackOption(
         val mediaPlayerIndex: Int,
         val label: String,
         val shortFormat: String,
         val isUnknownFallback: Boolean = false
     )
+
+    private class MaxHeightScrollView(
+        context: Context,
+        private val maxHeightPx: Int
+    ) : ScrollView(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val capped = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+            super.onMeasure(widthMeasureSpec, capped)
+        }
+    }
 
     private lateinit var shortcut: ShortcutItem
     private lateinit var filePath: String
@@ -61,7 +81,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var seekPreviewTarget: TextView
     private lateinit var seekPreviewHint: TextView
 
-    // 底部 HUD 与胶囊
+    // 底部精简控制栏
     private lateinit var hudLayout: LinearLayout
     private lateinit var titleText: TextView
     private lateinit var hintText: TextView
@@ -69,20 +89,27 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var totalTimeText: TextView
     private lateinit var seekBar: SeekBar
     private lateinit var capsuleRow: LinearLayout
-    private lateinit var subtitleBtn: Button
+    private lateinit var subTrackBtn: Button
+    private lateinit var subSyncBtn: Button
+    private lateinit var subStyleBtn: Button
     private lateinit var audioBtn: Button
     private lateinit var ratioBtn: Button
     private lateinit var episodeBtn: Button
-    private lateinit var restartBtn: Button
 
-    // 右侧字幕实时调节抽屉
-    private lateinit var subtitleDrawer: LinearLayout
-    private lateinit var drawerScroll: ScrollView
-    private lateinit var drawerSubtitleStatus: TextView
-    private val drawerRows = mutableListOf<LinearLayout>()
-    private val drawerValueViews = mutableListOf<TextView>()
-    private var subtitleDrawerOpen = false
-    private var drawerSelectedIndex = 0
+    // 统一右上角自适应悬浮卡片
+    private lateinit var rightPanelCard: LinearLayout
+    private lateinit var panelTitleView: TextView
+    private lateinit var panelSubTitleView: TextView
+    private lateinit var panelScrollView: MaxHeightScrollView
+    private lateinit var panelContentBox: LinearLayout
+    private lateinit var panelFooterView: TextView
+
+    private var activePanel: PanelMode = PanelMode.NONE
+    private var panelSelectedIndex: Int = 0
+    private val panelRows = mutableListOf<LinearLayout>()
+    private val styleValueViews = mutableListOf<TextView>()
+    private var syncStatusTextView: TextView? = null
+    private var syncStepTextView: TextView? = null
 
     // 播放器状态
     private var mediaPlayer: MediaPlayer? = null
@@ -101,15 +128,21 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // 字幕引擎状态
     private var subtitleSettings: SubtitleSettings = SubtitleSettings()
     private val subtitleOptions = mutableListOf<SubtitleTrackOption>()
-    private var activeSubtitleOption: SubtitleTrackOption = SubtitleTrackOption("off", "关闭字幕", SubtitleSourceKind.OFF)
+    private var activeSubtitleOption: SubtitleTrackOption =
+        SubtitleTrackOption("off", "关闭字幕", SubtitleSourceKind.OFF)
     private var userManuallyPickedSubtitle = false
     private var externalSubEntries: List<MediaEntry> = emptyList()
     @Volatile private var staticSubtitleCues: List<SubtitleCue> = emptyList()
     @Volatile private var liveSniffer: MkvLiveSubtitleSniffer? = null
-    // 正值 = 字幕推迟（晚出现），负值 = 字幕提前（早出现）；步长 100ms (0.1s)
+
+    // 正值 = 字幕推迟（晚出现），负值 = 字幕提前（早出现）；按影片持久化
     private var subtitleDelayMs: Long = 0L
     private var subtitleLoadingNote: String = ""
     private val subtitleLoadGen = AtomicInteger(0)
+
+    // 同步长按加速状态
+    private var syncHoldStartMs: Long = 0L
+    private var syncLastStepMs: Long = 0L
 
     private val previewCues: List<SubtitleCue> by lazy {
         listOf(
@@ -127,7 +160,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // 底部胶囊焦点模式
     private var capsuleMode = false
 
-    // 长按左右键加速预览
+    // 长按左右键加速预览快进/快退
     private var isSeekPreviewing = false
     private var seekBasePosMs = 0
     private var seekAccumDeltaMs = 0
@@ -208,7 +241,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
             updateTelemetryText()
-            if (subtitleDrawerOpen) refreshDrawerValues()
+            if (activePanel == PanelMode.SUB_TRACK || activePanel == PanelMode.SUB_SYNC) {
+                refreshActivePanelSubtitleMeta()
+            }
             handler.postDelayed(this, 600)
         }
     }
@@ -272,7 +307,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER
             )
-            setOnClickListener { showHudTemporarily() }
+            setOnClickListener {
+                if (activePanel != PanelMode.NONE) closeRightPanel() else showHudTemporarily()
+            }
         }
         rootLayout.addView(surfaceView)
 
@@ -364,6 +401,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         seekPreviewBox.addView(seekPreviewHint)
         rootLayout.addView(seekPreviewBox)
 
+        // 底部控制栏（精简为：字幕选择 / 字幕同步 / 字幕样式 / 音轨 / 比例 / 选集）
         hudLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#CC0F1115"))
@@ -390,7 +428,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         hudLayout.addView(titleText)
 
         hintText = TextView(this).apply {
-            text = "确定:暂停  左右短/长按:加速快进退  上键:状态条  下键:菜单  菜单键:字幕调节  返回:退出"
+            text = "确定:暂停  左右短/长按:加速快进退  上键:状态条  下/菜单键:播放设置  返回:退出"
             textSize = 12f
             setTextColor(UiKit.TEXT_SECONDARY)
             setPadding(0, UiKit.dp(this@PlayerActivity, 4), 0, UiKit.dp(this@PlayerActivity, 10))
@@ -440,194 +478,425 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             setPadding(0, UiKit.dp(this@PlayerActivity, 12), 0, 0)
         }
 
-        subtitleBtn = createCapsuleButton("字幕：探测中") {
-            exitCapsuleMode()
-            openSubtitleDrawer()
-        }
-        audioBtn = createCapsuleButton("音轨：探测中") { showAudioTrackDialog() }
-        ratioBtn = createCapsuleButton("比例：${aspectMode.label}") { cycleAspectRatio() }
-        episodeBtn = createCapsuleButton("选集 (${playlistIndex + 1}/${playlist.size})") { showEpisodeDialog() }
-        restartBtn = createCapsuleButton("从头播放") {
-            seekToPos(0)
-            exitCapsuleMode()
-            showAlertBanner("已从头开始播放")
-        }
+        subTrackBtn = createCapsuleButton("字幕选择") { openRightPanel(PanelMode.SUB_TRACK) }
+        subSyncBtn = createCapsuleButton("字幕同步") { openRightPanel(PanelMode.SUB_SYNC) }
+        subStyleBtn = createCapsuleButton("字幕样式") { openRightPanel(PanelMode.SUB_STYLE) }
+        audioBtn = createCapsuleButton("音轨") { openRightPanel(PanelMode.AUDIO) }
+        ratioBtn = createCapsuleButton("比例：${aspectMode.label}") { openRightPanel(PanelMode.RATIO) }
+        episodeBtn = createCapsuleButton("选集 (${playlistIndex + 1}/${playlist.size})") { openRightPanel(PanelMode.EPISODE) }
 
-        capsuleRow.addView(subtitleBtn)
+        capsuleRow.addView(subTrackBtn)
+        capsuleRow.addView(subSyncBtn)
+        capsuleRow.addView(subStyleBtn)
         capsuleRow.addView(audioBtn)
         capsuleRow.addView(ratioBtn)
         if (playlist.size > 1) capsuleRow.addView(episodeBtn)
-        capsuleRow.addView(restartBtn)
         setCapsulesFocusable(false)
 
         hudLayout.addView(capsuleRow)
         rootLayout.addView(hudLayout)
 
-        setupSubtitleDrawer()
-        rootLayout.addView(subtitleDrawer)
+        setupRightPanelCard()
+        rootLayout.addView(rightPanelCard)
 
         setContentView(rootLayout)
     }
 
-    private fun setupSubtitleDrawer() {
-        val drawerWidth = (resources.displayMetrics.widthPixels * 0.36f)
-            .toInt()
-            .coerceIn(UiKit.dp(this, 320), UiKit.dp(this, 480))
+    // ==================== 统一右上角自适应悬浮卡片 ====================
 
-        subtitleDrawer = LinearLayout(this).apply {
+    private fun setupRightPanelCard() {
+        val screenH = resources.displayMetrics.heightPixels
+        val maxListHeight = (screenH * 0.56f).toInt().coerceAtLeast(UiKit.dp(this, 220))
+
+        rightPanelCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#E612161F"))
+            background = UiKit.roundedBg(this@PlayerActivity, Color.parseColor("#E8141821"), 12, UiKit.BORDER_NORMAL, 1)
             setPadding(
-                UiKit.dp(this@PlayerActivity, 18),
-                UiKit.dp(this@PlayerActivity, 18),
-                UiKit.dp(this@PlayerActivity, 18),
-                UiKit.dp(this@PlayerActivity, 14)
+                UiKit.dp(this@PlayerActivity, 16),
+                UiKit.dp(this@PlayerActivity, 14),
+                UiKit.dp(this@PlayerActivity, 16),
+                UiKit.dp(this@PlayerActivity, 12)
             )
             layoutParams = FrameLayout.LayoutParams(
-                drawerWidth,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                Gravity.END
-            )
+                UiKit.dp(this@PlayerActivity, 320),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = UiKit.dp(this@PlayerActivity, 46)
+                rightMargin = UiKit.dp(this@PlayerActivity, 24)
+            }
             visibility = View.GONE
         }
 
-        subtitleDrawer.addView(TextView(this).apply {
-            text = "字幕实时调节"
-            textSize = 20f
+        panelTitleView = TextView(this).apply {
+            textSize = 18f
             setTextColor(UiKit.TEXT_PRIMARY)
-        })
+        }
+        rightPanelCard.addView(panelTitleView)
 
-        drawerSubtitleStatus = TextView(this).apply {
-            text = "当前：关闭"
+        panelSubTitleView = TextView(this).apply {
             textSize = 12f
             setTextColor(UiKit.ACCENT_GREEN)
-            setPadding(0, UiKit.dp(this@PlayerActivity, 4), 0, UiKit.dp(this@PlayerActivity, 10))
+            setPadding(0, UiKit.dp(this@PlayerActivity, 3), 0, UiKit.dp(this@PlayerActivity, 8))
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
         }
-        subtitleDrawer.addView(drawerSubtitleStatus)
+        rightPanelCard.addView(panelSubTitleView)
 
-        drawerScroll = ScrollView(this).apply {
+        panelScrollView = MaxHeightScrollView(this, maxListHeight).apply {
             isVerticalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
-        val listBox = LinearLayout(this).apply {
+        panelContentBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
+        panelScrollView.addView(panelContentBox)
+        rightPanelCard.addView(panelScrollView)
 
-        val labels = listOf(
-            "字幕轨道",
-            "时间同步 (左提前/右推迟)",
-            "文字大小",
-            "垂直位置",
-            "文字颜色",
-            "文字描边",
-            "文字背景",
-            "ASS 样式保留"
-        )
+        panelFooterView = TextView(this).apply {
+            textSize = 11f
+            setTextColor(UiKit.TEXT_SECONDARY)
+            setPadding(0, UiKit.dp(this@PlayerActivity, 8), 0, 0)
+        }
+        rightPanelCard.addView(panelFooterView)
+    }
 
-        drawerRows.clear()
-        drawerValueViews.clear()
+    private fun openRightPanel(mode: PanelMode) {
+        capsuleMode = false
+        setCapsulesFocusable(false)
+        hudLayout.visibility = View.GONE
+        handler.removeCallbacks(hideHudRunnable)
+
+        activePanel = mode
+        syncHoldStartMs = 0L
+
+        val screenW = resources.displayMetrics.widthPixels
+        val targetWidth = when (mode) {
+            PanelMode.SUB_SYNC, PanelMode.RATIO ->
+                (screenW * 0.27f).toInt().coerceIn(UiKit.dp(this, 270), UiKit.dp(this, 380))
+            PanelMode.SUB_STYLE ->
+                (screenW * 0.31f).toInt().coerceIn(UiKit.dp(this, 300), UiKit.dp(this, 430))
+            else ->
+                (screenW * 0.34f).toInt().coerceIn(UiKit.dp(this, 320), UiKit.dp(this, 470))
+        }
+        val lp = rightPanelCard.layoutParams as FrameLayout.LayoutParams
+        lp.width = targetWidth
+        rightPanelCard.layoutParams = lp
+
+        rebuildRightPanelContent()
+        rightPanelCard.visibility = View.VISIBLE
+        renderSubtitlesNow()
+    }
+
+    private fun closeRightPanel() {
+        val wasSync = activePanel == PanelMode.SUB_SYNC
+        activePanel = PanelMode.NONE
+        syncHoldStartMs = 0L
+        rightPanelCard.visibility = View.GONE
+        if (wasSync) {
+            saveCurrentProgressIfPrepared()
+        }
+        renderSubtitlesNow()
+    }
+
+    private fun rebuildRightPanelContent() {
+        panelContentBox.removeAllViews()
+        panelRows.clear()
+        styleValueViews.clear()
+        syncStatusTextView = null
+        syncStepTextView = null
+        panelSubTitleView.visibility = View.GONE
+
+        when (activePanel) {
+            PanelMode.SUB_TRACK -> buildSubtitleTrackPanel()
+            PanelMode.SUB_SYNC -> buildSubtitleSyncPanel()
+            PanelMode.SUB_STYLE -> buildSubtitleStylePanel()
+            PanelMode.AUDIO -> buildAudioPanel()
+            PanelMode.RATIO -> buildRatioPanel()
+            PanelMode.EPISODE -> buildEpisodePanel()
+            PanelMode.NONE -> Unit
+        }
+        if (panelRows.isNotEmpty()) {
+            panelSelectedIndex = panelSelectedIndex.coerceIn(0, panelRows.lastIndex)
+            updatePanelHighlight()
+        }
+    }
+
+    private fun buildSubtitleTrackPanel() {
+        panelTitleView.text = "字幕选择"
+        refreshActivePanelSubtitleMeta()
+        panelSelectedIndex = subtitleOptions.indexOfFirst { it.id == activeSubtitleOption.id }.coerceAtLeast(0)
+
+        subtitleOptions.forEachIndexed { idx, opt ->
+            val mark = if (opt.id == activeSubtitleOption.id) "✓ " else "   "
+            val row = createSimplePanelRow(mark + opt.label, isActive = opt.id == activeSubtitleOption.id) {
+                panelSelectedIndex = idx
+                selectSubtitleOption(opt, manual = true)
+                closeRightPanel()
+            }
+            panelRows.add(row)
+            panelContentBox.addView(row)
+        }
+        panelFooterView.text = "上下选择 · 确定生效 · 返回关闭"
+    }
+
+    private fun buildSubtitleSyncPanel() {
+        panelTitleView.text = "字幕同步"
+        refreshActivePanelSubtitleMeta()
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = UiKit.roundedBg(this@PlayerActivity, UiKit.BG_CARD, 8, UiKit.ACCENT_BLUE, 1)
+            setPadding(
+                UiKit.dp(this@PlayerActivity, 14),
+                UiKit.dp(this@PlayerActivity, 14),
+                UiKit.dp(this@PlayerActivity, 14),
+                UiKit.dp(this@PlayerActivity, 14)
+            )
+        }
+
+        val statusTv = TextView(this).apply {
+            text = formatSyncLabel(subtitleDelayMs)
+            textSize = 20f
+            setTextColor(UiKit.ACCENT_BLUE)
+            gravity = Gravity.CENTER
+        }
+        syncStatusTextView = statusTv
+        box.addView(statusTv)
+
+        val stepTv = TextView(this).apply {
+            text = "◀ 左键提前(字慢了)    右键推迟(字快了) ▶"
+            textSize = 12f
+            setTextColor(UiKit.TEXT_PRIMARY)
+            gravity = Gravity.CENTER
+            setPadding(0, UiKit.dp(this@PlayerActivity, 8), 0, UiKit.dp(this@PlayerActivity, 10))
+        }
+        syncStepTextView = stepTv
+        box.addView(stepTv)
+
+        // 兼顾模拟器/鼠标点击的 3 个快捷操作按钮（不抢 TV 遥控器按键焦点）
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        fun miniBtn(txt: String, action: () -> Unit): Button = Button(this).apply {
+            text = txt
+            textSize = 12f
+            isAllCaps = false
+            isFocusable = false
+            setTextColor(UiKit.TEXT_PRIMARY)
+            background = UiKit.roundedBg(this@PlayerActivity, Color.parseColor("#26354D"), 6, UiKit.BORDER_NORMAL, 1)
+            setPadding(UiKit.dp(this@PlayerActivity, 10), UiKit.dp(this@PlayerActivity, 6), UiKit.dp(this@PlayerActivity, 10), UiKit.dp(this@PlayerActivity, 6))
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                leftMargin = UiKit.dp(this@PlayerActivity, 4)
+                rightMargin = UiKit.dp(this@PlayerActivity, 4)
+            }
+            setOnClickListener { action() }
+        }
+        btnRow.addView(miniBtn("◀ 提前0.1s") { stepSyncBy(-100L) })
+        btnRow.addView(miniBtn("归零") { resetSyncOffset() })
+        btnRow.addView(miniBtn("推迟0.1s ▶") { stepSyncBy(+100L) })
+        box.addView(btnRow)
+
+        panelContentBox.addView(box)
+        panelFooterView.text = "短按0.1s · 长按加速 · 确定归零 · 关闭自动记住"
+    }
+
+    private fun buildSubtitleStylePanel() {
+        panelTitleView.text = "字幕样式"
+        panelSubTitleView.visibility = View.VISIBLE
+        panelSubTitleView.text = "左侧字幕实时预览（调节后全局保存）"
+
+        val labels = listOf("文字大小", "垂直位置", "文字颜色", "文字描边", "文字背景", "ASS 样式")
         labels.forEachIndexed { idx, label ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(
                     UiKit.dp(this@PlayerActivity, 12),
-                    UiKit.dp(this@PlayerActivity, 11),
+                    UiKit.dp(this@PlayerActivity, 10),
                     UiKit.dp(this@PlayerActivity, 12),
-                    UiKit.dp(this@PlayerActivity, 11)
+                    UiKit.dp(this@PlayerActivity, 10)
                 )
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = UiKit.dp(this@PlayerActivity, 7) }
+                ).apply { bottomMargin = UiKit.dp(this@PlayerActivity, 6) }
                 setOnClickListener {
-                    drawerSelectedIndex = idx
-                    updateDrawerHighlight()
-                    if (idx == 0) showSubtitleTrackDialog() else adjustDrawerRow(idx, +1)
+                    panelSelectedIndex = idx
+                    updatePanelHighlight()
+                    adjustStyleRow(idx, +1)
                 }
             }
-
             row.addView(TextView(this).apply {
                 text = label
                 textSize = 14f
                 setTextColor(UiKit.TEXT_PRIMARY)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
-
             val valTv = TextView(this).apply {
                 textSize = 14f
                 setTextColor(UiKit.ACCENT_BLUE)
                 gravity = Gravity.END
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                maxWidth = (drawerWidth * 0.52f).toInt()
             }
             row.addView(valTv)
+            panelRows.add(row)
+            styleValueViews.add(valTv)
+            panelContentBox.addView(row)
+        }
+        refreshStyleRowValues()
+        panelFooterView.text = "上下选项 · 左右实时调节 · 返回关闭"
+    }
 
-            drawerRows.add(row)
-            drawerValueViews.add(valTv)
-            listBox.addView(row)
+    private fun buildAudioPanel() {
+        refreshAudioTracks()
+        panelTitleView.text = "选择音轨（音频直通）"
+
+        if (audioTracks.isEmpty()) {
+            panelSubTitleView.visibility = View.VISIBLE
+            panelSubTitleView.text = "当前视频仅检测到默认音轨"
+            panelFooterView.text = "按返回键关闭"
+            return
         }
 
-        drawerScroll.addView(listBox)
-        subtitleDrawer.addView(drawerScroll)
+        panelSelectedIndex = audioTracks
+            .indexOfFirst { it.mediaPlayerIndex == selectedAudioMpIndex && it.mediaPlayerIndex >= 0 }
+            .coerceAtLeast(0)
 
-        subtitleDrawer.addView(TextView(this).apply {
-            text = "上下选项目 · 同步项左键提前0.1s / 右键推迟0.1s · 确定归零或选轨 · 返回关闭"
-            textSize = 11f
-            setTextColor(UiKit.TEXT_SECONDARY)
-            setPadding(0, UiKit.dp(this@PlayerActivity, 8), 0, 0)
-        })
+        audioTracks.forEachIndexed { idx, opt ->
+            val isSel = opt.mediaPlayerIndex >= 0 && opt.mediaPlayerIndex == selectedAudioMpIndex
+            val mark = when {
+                opt.mediaPlayerIndex < 0 -> "× "
+                isSel -> "✓ "
+                else -> "   "
+            }
+            val row = createSimplePanelRow(mark + opt.label, isActive = isSel, isDisabled = opt.mediaPlayerIndex < 0) {
+                panelSelectedIndex = idx
+                commitAudioSelection(opt)
+            }
+            panelRows.add(row)
+            panelContentBox.addView(row)
+        }
+
+        val hasMissing = audioTracks.any { it.mediaPlayerIndex < 0 }
+        panelFooterView.text = if (hasMissing) {
+            "上下选择 · 确定切换 | $rawTrackSummary"
+        } else {
+            "上下选择 · 确定切换并保持音频直通 · 返回关闭"
+        }
     }
 
-    private fun openSubtitleDrawer() {
-        subtitleDrawerOpen = true
-        hudLayout.visibility = View.GONE
-        subtitleDrawer.visibility = View.VISIBLE
-        drawerSelectedIndex = drawerSelectedIndex.coerceIn(0, drawerRows.lastIndex)
-        refreshDrawerValues()
-        updateDrawerHighlight()
-        renderSubtitlesNow()
+    private fun buildRatioPanel() {
+        panelTitleView.text = "画面比例"
+        val all = AspectMode.values()
+        panelSelectedIndex = aspectMode.ordinal
+
+        all.forEachIndexed { idx, mode ->
+            val isSel = mode == aspectMode
+            val mark = if (isSel) "✓ " else "   "
+            val row = createSimplePanelRow(mark + mode.label, isActive = isSel) {
+                panelSelectedIndex = idx
+                applyRatioSelection(mode, closeAfter = true)
+            }
+            panelRows.add(row)
+            panelContentBox.addView(row)
+        }
+        panelFooterView.text = "上下实时切换对比 · 确定/返回关闭"
     }
 
-    private fun closeSubtitleDrawer() {
-        subtitleDrawerOpen = false
-        subtitleDrawer.visibility = View.GONE
-        renderSubtitlesNow()
+    private fun buildEpisodePanel() {
+        panelTitleView.text = "选集（共 ${playlist.size} 集）"
+        panelSelectedIndex = playlistIndex
+
+        playlist.forEachIndexed { idx, item ->
+            val isCur = idx == playlistIndex
+            val prefix = if (isCur) "▶ " else "${idx + 1}. "
+            val row = createSimplePanelRow(prefix + item.name, isActive = isCur) {
+                panelSelectedIndex = idx
+                closeRightPanel()
+                if (idx != playlistIndex) switchToEpisode(idx)
+            }
+            panelRows.add(row)
+            panelContentBox.addView(row)
+        }
+        panelFooterView.text = "上下选集 · 确定播放 · 返回关闭"
     }
 
-    private fun updateDrawerHighlight() {
-        drawerRows.forEachIndexed { idx, row ->
-            val selected = idx == drawerSelectedIndex
+    private fun createSimplePanelRow(
+        label: String,
+        isActive: Boolean = false,
+        isDisabled: Boolean = false,
+        onClick: () -> Unit
+    ): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                UiKit.dp(this@PlayerActivity, 12),
+                UiKit.dp(this@PlayerActivity, 10),
+                UiKit.dp(this@PlayerActivity, 12),
+                UiKit.dp(this@PlayerActivity, 10)
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiKit.dp(this@PlayerActivity, 6) }
+            addView(TextView(this@PlayerActivity).apply {
+                text = label
+                textSize = 14f
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(
+                    when {
+                        isDisabled -> UiKit.TEXT_MUTED
+                        isActive -> Color.parseColor("#80D8FF")
+                        else -> UiKit.TEXT_PRIMARY
+                    }
+                )
+            })
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun updatePanelHighlight() {
+        panelRows.forEachIndexed { idx, row ->
+            val selected = idx == panelSelectedIndex
             row.background = if (selected) {
                 UiKit.roundedBg(this, Color.parseColor("#26354D"), 6, UiKit.ACCENT_BLUE, 2)
             } else {
                 UiKit.roundedBg(this, UiKit.BG_CARD, 6, UiKit.BORDER_NORMAL, 1)
             }
         }
-        val targetRow = drawerRows.getOrNull(drawerSelectedIndex) ?: return
-        drawerScroll.post {
+        val targetRow = panelRows.getOrNull(panelSelectedIndex) ?: return
+        panelScrollView.post {
             val top = targetRow.top
             val bottom = targetRow.bottom
-            val scrollY = drawerScroll.scrollY
-            val visH = drawerScroll.height
+            val scrollY = panelScrollView.scrollY
+            val visH = panelScrollView.height
+            if (visH <= 0) return@post
             if (top < scrollY) {
-                drawerScroll.smoothScrollTo(0, top)
+                panelScrollView.smoothScrollTo(0, top)
             } else if (bottom > scrollY + visH) {
-                drawerScroll.smoothScrollTo(0, bottom - visH)
+                panelScrollView.smoothScrollTo(0, bottom - visH)
             }
         }
     }
 
-    private fun refreshDrawerValues() {
-        val syncStr = formatSyncLabel(subtitleDelayMs)
-        val liveCountHint = when (activeSubtitleOption.kind) {
+    private fun refreshActivePanelSubtitleMeta() {
+        val countInfo = when (activeSubtitleOption.kind) {
             SubtitleSourceKind.EMBEDDED_SMB_LIVE -> {
                 val tn = activeSubtitleOption.embeddedTrack?.trackNumber ?: -1
-                val cnt = liveSniffer?.cueCount(tn) ?: 0
-                "（已流式提取 ${cnt} 条）"
+                "（已流式提取 ${liveSniffer?.cueCount(tn) ?: 0} 条）"
             }
             SubtitleSourceKind.EXTERNAL, SubtitleSourceKind.EMBEDDED_LOCAL -> {
                 if (subtitleLoadingNote.isNotBlank()) "（$subtitleLoadingNote）"
@@ -635,78 +904,122 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
             else -> ""
         }
-
-        drawerSubtitleStatus.text = "当前：${activeSubtitleOption.label} $liveCountHint"
-
-        val values = listOf(
-            "< ${activeSubtitleOption.label} >",
-            "< $syncStr >",
-            "< ${subtitleSettings.scalePercent}% >",
-            "< 距底 ${subtitleSettings.bottomMarginPercent}% >",
-            "< ${subtitleSettings.colorLabel()} >",
-            "< ${subtitleSettings.strokeLabel()} >",
-            "< ${subtitleSettings.bgLabel()} >",
-            if (subtitleSettings.preserveAssStyle) "< 保留大小与颜色 >" else "< 统一覆盖 >"
-        )
-        values.forEachIndexed { i, v ->
-            drawerValueViews.getOrNull(i)?.text = v
-        }
+        panelSubTitleView.visibility = View.VISIBLE
+        panelSubTitleView.text = "当前：${activeSubtitleOption.label} $countInfo"
     }
 
-    private fun adjustDrawerRow(rowIdx: Int, delta: Int) {
+    private fun refreshStyleRowValues() {
+        val values = listOf(
+            "◀ ${subtitleSettings.scalePercent}% ▶",
+            "◀ 距底 ${subtitleSettings.bottomMarginPercent}% ▶",
+            "◀ ${subtitleSettings.colorLabel()} ▶",
+            "◀ ${subtitleSettings.strokeLabel()} ▶",
+            "◀ ${subtitleSettings.bgLabel()} ▶",
+            if (subtitleSettings.preserveAssStyle) "◀ 保留大小颜色 ▶" else "◀ 统一覆盖 ▶"
+        )
+        values.forEachIndexed { i, v -> styleValueViews.getOrNull(i)?.text = v }
+    }
+
+    private fun adjustStyleRow(rowIdx: Int, delta: Int) {
         when (rowIdx) {
-            0 -> { // 切换字幕轨
-                if (subtitleOptions.size > 1) {
-                    val curIdx = subtitleOptions.indexOfFirst { it.id == activeSubtitleOption.id }.coerceAtLeast(0)
-                    val nextIdx = (curIdx + delta + subtitleOptions.size) % subtitleOptions.size
-                    selectSubtitleOption(subtitleOptions[nextIdx], manual = true)
-                }
-            }
-            1 -> { // 时间同步：固定 0.1s 步长（左键 -1 提前，右键 +1 推迟）
-                subtitleDelayMs = (subtitleDelayMs + delta * 100L).coerceIn(-120_000L, 120_000L)
-            }
-            2 -> { // 文字大小 60% ~ 200%
-                val next = (subtitleSettings.scalePercent + delta * 10).coerceIn(60, 200)
-                applySubtitleSettings(subtitleSettings.copy(scalePercent = next))
-            }
-            3 -> { // 垂直位置
-                val next = (subtitleSettings.bottomMarginPercent + delta * 2).coerceIn(2, 45)
-                applySubtitleSettings(subtitleSettings.copy(bottomMarginPercent = next))
-            }
-            4 -> { // 颜色
+            0 -> applySubtitleSettings(
+                subtitleSettings.copy(scalePercent = (subtitleSettings.scalePercent + delta * 10).coerceIn(60, 200))
+            )
+            1 -> applySubtitleSettings(
+                subtitleSettings.copy(bottomMarginPercent = (subtitleSettings.bottomMarginPercent + delta * 2).coerceIn(2, 45))
+            )
+            2 -> {
                 val len = SubtitleSettings.COLOR_VALUES.size
-                val next = (subtitleSettings.colorIndex + delta + len) % len
-                applySubtitleSettings(subtitleSettings.copy(colorIndex = next))
+                applySubtitleSettings(subtitleSettings.copy(colorIndex = (subtitleSettings.colorIndex + delta + len) % len))
             }
-            5 -> { // 描边
+            3 -> {
                 val len = SubtitleSettings.STROKE_LABELS.size
-                val next = (subtitleSettings.strokeMode + delta + len) % len
-                applySubtitleSettings(subtitleSettings.copy(strokeMode = next))
+                applySubtitleSettings(subtitleSettings.copy(strokeMode = (subtitleSettings.strokeMode + delta + len) % len))
             }
-            6 -> { // 背景底框
+            4 -> {
                 val len = SubtitleSettings.BG_LABELS.size
-                val next = (subtitleSettings.bgMode + delta + len) % len
-                applySubtitleSettings(subtitleSettings.copy(bgMode = next))
+                applySubtitleSettings(subtitleSettings.copy(bgMode = (subtitleSettings.bgMode + delta + len) % len))
             }
-            7 -> { // ASS 样式开关
-                applySubtitleSettings(subtitleSettings.copy(preserveAssStyle = !subtitleSettings.preserveAssStyle))
-            }
+            5 -> applySubtitleSettings(subtitleSettings.copy(preserveAssStyle = !subtitleSettings.preserveAssStyle))
         }
-        refreshDrawerValues()
+        refreshStyleRowValues()
         renderSubtitlesNow()
     }
 
-    private fun handleDrawerCenterKey() {
-        when (drawerSelectedIndex) {
-            0 -> showSubtitleTrackDialog()
-            1 -> {
-                subtitleDelayMs = 0L
-                showAlertBanner("字幕时间同步已归零 (正常 0.0s)")
-                refreshDrawerValues()
-                renderSubtitlesNow()
+    private fun handleSyncKeyStep(direction: Int, repeatCount: Int) {
+        val now = System.currentTimeMillis()
+        if (repeatCount == 0 || syncHoldStartMs == 0L) {
+            syncHoldStartMs = now
+            syncLastStepMs = 0L
+        }
+        if (repeatCount > 0 && now - syncLastStepMs < 130L) return
+        syncLastStepMs = now
+
+        val held = now - syncHoldStartMs
+        val stepMs = when {
+            held >= 2000L -> 1000L
+            held >= 800L -> 500L
+            else -> 100L
+        }
+        stepSyncBy(direction * stepMs)
+        syncStepTextView?.text = if (stepMs > 100L) {
+            "加速微调中：当前步进 ${String.format(Locale.US, "%.1fs", stepMs / 1000.0)}"
+        } else {
+            "◀ 左键提前(字慢了)    右键推迟(字快了) ▶"
+        }
+    }
+
+    private fun stepSyncBy(deltaMs: Long) {
+        subtitleDelayMs = (subtitleDelayMs + deltaMs).coerceIn(-180_000L, 180_000L)
+        syncStatusTextView?.text = formatSyncLabel(subtitleDelayMs)
+        updateSyncButtonLabel()
+        renderSubtitlesNow()
+        updateTelemetryText()
+    }
+
+    private fun resetSyncOffset() {
+        subtitleDelayMs = 0L
+        syncStatusTextView?.text = formatSyncLabel(0L)
+        syncStepTextView?.text = "已归零（正常 0.0s）"
+        updateSyncButtonLabel()
+        renderSubtitlesNow()
+        updateTelemetryText()
+        saveCurrentProgressIfPrepared()
+    }
+
+    private fun commitAudioSelection(chosen: AudioTrackOption) {
+        if (chosen.mediaPlayerIndex < 0) {
+            Toast.makeText(this, "当前设备内核未暴露该音轨", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            mediaPlayer?.selectTrack(chosen.mediaPlayerIndex)
+            selectedAudioMpIndex = chosen.mediaPlayerIndex
+            refreshAudioTracks()
+            showAlertBanner("已切换音轨：${chosen.label}")
+            closeRightPanel()
+        } catch (e: Exception) {
+            Toast.makeText(this, "切换音轨失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun applyRatioSelection(mode: AspectMode, closeAfter: Boolean) {
+        aspectMode = mode
+        ratioBtn.text = "比例：${aspectMode.label}"
+        applyAspectRatio()
+        if (closeAfter) {
+            showAlertBanner("画面比例：${aspectMode.label}")
+            closeRightPanel()
+        } else {
+            // 实时更新列表中 ✓ 标记
+            val all = AspectMode.values()
+            panelRows.forEachIndexed { idx, row ->
+                val tv = row.getChildAt(0) as? TextView ?: return@forEachIndexed
+                val m = all[idx]
+                val isSel = m == aspectMode
+                tv.text = (if (isSel) "✓ " else "   ") + m.label
+                tv.setTextColor(if (isSel) Color.parseColor("#80D8FF") else UiKit.TEXT_PRIMARY)
             }
-            7 -> adjustDrawerRow(7, +1)
-            else -> adjustDrawerRow(drawerSelectedIndex, +1)
         }
     }
 
@@ -725,6 +1038,18 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun updateSyncButtonLabel() {
+        subSyncBtn.text = if (subtitleDelayMs == 0L) {
+            "字幕同步"
+        } else {
+            val absSec = kotlin.math.abs(subtitleDelayMs) / 1000.0
+            if (subtitleDelayMs < 0L) String.format(Locale.US, "同步:提前%.1fs", absSec)
+            else String.format(Locale.US, "同步:推迟%.1fs", absSec)
+        }
+    }
+
+    // ==================== 底部胶囊模式 ====================
+
     private fun createCapsuleButton(label: String, onClick: () -> Unit): Button {
         return UiKit.tvButton(this, label, onClick = onClick).apply {
             textSize = 14f
@@ -732,13 +1057,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                rightMargin = UiKit.dp(this@PlayerActivity, 12)
+                rightMargin = UiKit.dp(this@PlayerActivity, 10)
             }
         }
     }
 
     private fun setCapsulesFocusable(enabled: Boolean) {
-        val all = listOf(subtitleBtn, audioBtn, ratioBtn, episodeBtn, restartBtn)
+        val all = listOf(subTrackBtn, subSyncBtn, subStyleBtn, audioBtn, ratioBtn, episodeBtn)
         all.forEach { btn ->
             btn.isFocusable = enabled
             btn.isFocusableInTouchMode = false
@@ -746,18 +1071,19 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun enterCapsuleMode() {
+        if (activePanel != PanelMode.NONE) closeRightPanel()
         capsuleMode = true
         hudLayout.visibility = View.VISIBLE
         handler.removeCallbacks(hideHudRunnable)
         setCapsulesFocusable(true)
-        hintText.text = "菜单模式：左右选择功能，确定执行，上键或返回键退出"
-        subtitleBtn.requestFocus()
+        hintText.text = "设置栏：左右选择项目，确定展开右上角面板，上键/菜单/返回关闭"
+        subTrackBtn.requestFocus()
     }
 
     private fun exitCapsuleMode() {
         capsuleMode = false
         setCapsulesFocusable(false)
-        hintText.text = "确定:暂停  左右短/长按:加速快进退  上键:状态条  下键:菜单  菜单键:字幕调节  返回:退出"
+        hintText.text = "确定:暂停  左右短/长按:加速快进退  上键:状态条  下/菜单键:播放设置  返回:退出"
         showHudTemporarily()
     }
 
@@ -776,6 +1102,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun startPlayback(holder: SurfaceHolder) {
         releaseAll(saveProgress = false)
         cancelAutoNext()
+        closeRightPanel()
         headerInfo = MediaHeaderInfo()
         audioTracks.clear()
         selectedAudioMpIndex = -1
@@ -794,7 +1121,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         subtitleOverlay.updateCues(emptyList())
 
         titleText.text = fileName
-        subtitleBtn.text = "字幕：探测中"
+        subTrackBtn.text = "字幕选择"
+        updateSyncButtonLabel()
         audioBtn.text = "音轨：探测中"
         episodeBtn.text = "选集 (${playlistIndex + 1}/${playlist.size})"
 
@@ -820,7 +1148,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }.start()
 
-        // 2. 后台解析 MKV/MP4 文件头（音轨 + 内嵌字幕轨 + SMB MKV 旁路窃听器挂载）
+        // 2. 后台解析 MKV/MP4 文件头
         Thread {
             try {
                 val src: MediaSource = when (shortcut.type) {
@@ -839,6 +1167,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     runOnUiThread {
                         if (isPrepared) refreshAudioTracks()
                         rebuildSubtitleOptionsAndAutoSelect()
+                        if (activePanel == PanelMode.AUDIO) rebuildRightPanelContent()
                         updateTelemetryText()
                     }
                 }
@@ -881,7 +1210,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }.start()
     }
 
-    // ==================== 字幕轨发现、加载与实时渲染 ====================
+    // ==================== 字幕轨发现、加载与渲染 ====================
 
     private fun rebuildSubtitleOptionsAndAutoSelect() {
         val list = mutableListOf<SubtitleTrackOption>()
@@ -952,12 +1281,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     activeSubtitleOption.label.startsWith("外挂 ·")
                 if (!alreadyHasMatchedExt) {
                     selectSubtitleOption(candidate, manual = false)
+                    if (activePanel == PanelMode.SUB_TRACK) rebuildRightPanelContent()
                     return
                 }
             }
         }
         updateSubtitleButtonLabel()
-        if (subtitleDrawerOpen) refreshDrawerValues()
+        if (activePanel == PanelMode.SUB_TRACK) rebuildRightPanelContent()
     }
 
     private fun pickPreferredEmbedded(list: List<SubtitleTrackOption>): SubtitleTrackOption? {
@@ -977,7 +1307,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun selectSubtitleOption(option: SubtitleTrackOption, manual: Boolean) {
         if (manual) userManuallyPickedSubtitle = true
         if (option.kind == SubtitleSourceKind.EMBEDDED_GRAPHIC_UNSUPPORTED) {
-            Toast.makeText(this, "该轨道为 PGS/VobSub 图形字幕，暂不支持文字自绘，请改选文本字幕或外挂字幕。", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "该轨道为 PGS/VobSub 图形字幕，暂不支持文字自绘，请改选文本或外挂字幕。", Toast.LENGTH_LONG).show()
             return
         }
 
@@ -1016,7 +1346,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                                 subtitleLoadingNote = ""
                                 updateSubtitleButtonLabel()
                                 if (manual) showAlertBanner("已加载外挂字幕（${cues.size} 条）")
-                                if (subtitleDrawerOpen) refreshDrawerValues()
                                 renderSubtitlesNow()
                             }
                         }
@@ -1025,7 +1354,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                             runOnUiThread {
                                 subtitleLoadingNote = "加载失败"
                                 Toast.makeText(this, "读取外挂字幕失败：${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
-                                if (subtitleDrawerOpen) refreshDrawerValues()
                             }
                         }
                     }
@@ -1034,7 +1362,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             SubtitleSourceKind.EMBEDDED_LOCAL -> {
                 val track = option.embeddedTrack ?: return
                 staticSubtitleCues = emptyList()
-                subtitleLoadingNote = "正在高速提取内嵌字幕..."
+                subtitleLoadingNote = "高速提取内嵌字幕..."
                 val curPath = filePath
                 val curName = fileName
                 val curHeader = headerInfo
@@ -1062,11 +1390,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                                 subtitleLoadingNote = ""
                                 updateSubtitleButtonLabel()
                                 if (cues.isNotEmpty()) {
-                                    showAlertBanner("内嵌字幕提取完成（${cues.size} 条），支持任意时间同步")
-                                } else {
-                                    showAlertBanner("未提取到文本字幕内容")
+                                    showAlertBanner("内嵌字幕提取完成（${cues.size} 条）")
                                 }
-                                if (subtitleDrawerOpen) refreshDrawerValues()
                                 renderSubtitlesNow()
                             }
                         }
@@ -1075,7 +1400,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                             runOnUiThread {
                                 subtitleLoadingNote = "提取失败"
                                 Toast.makeText(this, "提取内嵌字幕失败：${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
-                                if (subtitleDrawerOpen) refreshDrawerValues()
                             }
                         }
                     }
@@ -1083,29 +1407,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
             SubtitleSourceKind.EMBEDDED_SMB_LIVE -> {
                 staticSubtitleCues = emptyList()
-                if (manual) {
-                    showAlertBanner("已切换流式内嵌字幕（随网络缓冲实时提取）")
-                }
+                if (manual) showAlertBanner("已切换流式内嵌字幕（随缓冲实时提取）")
                 renderSubtitlesNow()
             }
             SubtitleSourceKind.EMBEDDED_GRAPHIC_UNSUPPORTED -> Unit
         }
-        if (subtitleDrawerOpen) refreshDrawerValues()
-    }
-
-    private fun showSubtitleTrackDialog() {
-        val labels = subtitleOptions.map { opt ->
-            val mark = if (opt.id == activeSubtitleOption.id) "✓ " else "   "
-            mark + opt.label
-        }.toTypedArray()
-
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("选择字幕轨（支持实时同步与样式调节）")
-            .setItems(labels) { _, which ->
-                val chosen = subtitleOptions.getOrNull(which) ?: return@setItems
-                selectSubtitleOption(chosen, manual = true)
-            }
-            .show()
     }
 
     private fun updateSubtitleButtonLabel() {
@@ -1115,20 +1421,23 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val graphicCount = subtitleOptions.count {
             it.kind == SubtitleSourceKind.EMBEDDED_GRAPHIC_UNSUPPORTED
         }
-        subtitleBtn.text = when {
+        subTrackBtn.text = when {
             activeSubtitleOption.kind == SubtitleSourceKind.OFF -> when {
-                textAvailCount > 0 -> "字幕 (关/共$textAvailCount)"
-                graphicCount > 0 -> "字幕：仅图形轨($graphicCount)"
-                else -> "字幕：无"
+                textAvailCount > 0 -> "字幕选择(关/$textAvailCount)"
+                graphicCount > 0 -> "字幕(仅图形$graphicCount)"
+                else -> "字幕选择(无)"
             }
-            subtitleLoadingNote.isNotBlank() -> "字幕：提取中"
-            else -> "字幕 ($textAvailCount)：开"
+            subtitleLoadingNote.isNotBlank() -> "字幕(提取中)"
+            else -> "字幕选择($textAvailCount)"
         }
     }
 
     private fun renderSubtitlesNow() {
+        // 仅在调节「字幕样式」且无真实台词时才展示样板预览；调同步时绝不弹假字干扰对口型
+        val allowPreview = activePanel == PanelMode.SUB_STYLE
+
         if (activeSubtitleOption.kind == SubtitleSourceKind.OFF) {
-            subtitleOverlay.updateCues(if (subtitleDrawerOpen) previewCues else emptyList())
+            subtitleOverlay.updateCues(if (allowPreview) previewCues else emptyList())
             return
         }
 
@@ -1137,8 +1446,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             try { mp.currentPosition.toLong() } catch (_: Exception) { 0L }
         } else 0L
 
-        // delayMs > 0（字幕推迟）：同一视频时刻查询更早的字幕时间点（posMs - delayMs）
-        // delayMs < 0（字幕提前）：同一视频时刻查询更晚的字幕时间点（posMs - delayMs）
+        // delayMs < 0（提前）：视频 0:50 时查 1:00 台词；delayMs > 0（推迟）：视频 1:10 时查 1:00 台词
         val queryMs = posMs - subtitleDelayMs
 
         val active: List<SubtitleCue> = when (activeSubtitleOption.kind) {
@@ -1152,7 +1460,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             else -> emptyList()
         }
 
-        if (active.isEmpty() && subtitleDrawerOpen) {
+        if (active.isEmpty() && allowPreview) {
             subtitleOverlay.updateCues(previewCues)
         } else {
             subtitleOverlay.updateCues(active)
@@ -1229,15 +1537,27 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 val dur = player.duration.coerceAtLeast(0)
                 seekBar.max = dur
                 totalTimeText.text = MediaFormats.formatDuration(dur.toLong())
-                hintText.text = "确定:暂停  左右短/长按:加速快进退  上键:状态条  下键:菜单  菜单键:字幕调节  返回:退出"
+                hintText.text = "确定:暂停  左右短/长按:加速快进退  上键:状态条  下/菜单键:播放设置  返回:退出"
 
                 refreshAudioTracks()
                 player.start()
 
+                // 恢复上次播放进度与该片记忆的字幕同步值
                 val saved = AppStore.getProgress(this, AppStore.videoKeyOf(shortcut, filePath))
-                if (saved != null && saved.positionMs > 5_000L && dur > 20_000 && saved.positionMs < dur - 15_000L) {
-                    seekToPos(saved.positionMs.toInt())
-                    showAlertBanner("已自动续播至 ${MediaFormats.formatDuration(saved.positionMs)}（下键可从头播放）")
+                val notes = mutableListOf<String>()
+                if (saved != null) {
+                    if (saved.subtitleDelayMs != 0L) {
+                        subtitleDelayMs = saved.subtitleDelayMs
+                        updateSyncButtonLabel()
+                        notes.add("已沿用${formatSyncLabel(subtitleDelayMs)}")
+                    }
+                    if (saved.positionMs > 5_000L && dur > 20_000 && saved.positionMs < dur - 15_000L) {
+                        seekToPos(saved.positionMs.toInt())
+                        notes.add("已续播至 ${MediaFormats.formatDuration(saved.positionMs)}")
+                    }
+                }
+                if (notes.isNotEmpty()) {
+                    showAlertBanner(notes.joinToString(" · "))
                 }
 
                 lastProgressSaveMs = System.currentTimeMillis()
@@ -1286,7 +1606,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    // ==================== 音轨识别与切换 ====================
+    // ==================== 音轨识别 ====================
 
     private fun refreshAudioTracks() {
         val mp = mediaPlayer ?: return
@@ -1382,61 +1702,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             else -> "(可选$selectableCount/共$totalCount)"
         }
 
-        audioBtn.text = if (currentOpt != null) "音轨 $badge：${currentOpt.shortFormat}" else "音轨：默认"
+        audioBtn.text = if (currentOpt != null) "音轨$badge:${currentOpt.shortFormat}" else "音轨"
         updateTelemetryText()
     }
 
-    private fun showAudioTrackDialog() {
-        refreshAudioTracks()
-        if (audioTracks.isEmpty()) {
-            Toast.makeText(this, "当前视频仅检测到默认音轨", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val items = mutableListOf<String>()
-        audioTracks.forEach { opt ->
-            val mark = when {
-                opt.mediaPlayerIndex < 0 -> "× "
-                opt.mediaPlayerIndex == selectedAudioMpIndex -> "✓ "
-                else -> "   "
-            }
-            items.add(mark + opt.label)
-        }
-        items.add("ℹ $rawTrackSummary")
-
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("选择音轨（切换后保持音频直通）")
-            .setItems(items.toTypedArray()) { _, which ->
-                if (which >= audioTracks.size) {
-                    Toast.makeText(this, rawTrackSummary, Toast.LENGTH_LONG).show()
-                    return@setItems
-                }
-                val chosen = audioTracks[which]
-                if (chosen.mediaPlayerIndex < 0) {
-                    Toast.makeText(this, "当前设备内核未暴露该音轨", Toast.LENGTH_LONG).show()
-                    return@setItems
-                }
-                try {
-                    mediaPlayer?.selectTrack(chosen.mediaPlayerIndex)
-                    selectedAudioMpIndex = chosen.mediaPlayerIndex
-                    refreshAudioTracks()
-                    showAlertBanner("已切换音轨：${chosen.label}")
-                } catch (e: Exception) {
-                    Toast.makeText(this, "切换音轨失败：${e.message}", Toast.LENGTH_LONG).show()
-                }
-                exitCapsuleMode()
-            }
-            .show()
-    }
-
-    // ==================== 画面比例与选集 ====================
-
-    private fun cycleAspectRatio() {
-        aspectMode = aspectMode.next()
-        ratioBtn.text = "比例：${aspectMode.label}"
-        applyAspectRatio()
-        showAlertBanner("画面比例：${aspectMode.label}")
-    }
+    // ==================== 画面比例与连播 ====================
 
     private fun applyAspectRatio() {
         val screenW = rootLayout.width
@@ -1480,21 +1750,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         surfaceView.layoutParams = FrameLayout.LayoutParams(targetW, targetH, Gravity.CENTER)
     }
 
-    private fun showEpisodeDialog() {
-        val labels = playlist.mapIndexed { idx, item ->
-            val mark = if (idx == playlistIndex) "▶ " else "${idx + 1}. "
-            mark + item.name
-        }.toTypedArray()
-
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("选集（共 ${playlist.size} 集）")
-            .setItems(labels) { _, which ->
-                exitCapsuleMode()
-                if (which != playlistIndex) switchToEpisode(which)
-            }
-            .show()
-    }
-
     private fun startAutoNextCountdown() {
         autoNextActive = true
         autoNextRemainingSec = 3
@@ -1523,38 +1778,105 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // ==================== 遥控器按键分发 ====================
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (subtitleDrawerOpen) {
-            return when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP -> {
-                    drawerSelectedIndex = (drawerSelectedIndex - 1 + drawerRows.size) % drawerRows.size
-                    updateDrawerHighlight()
-                    true
+        // 1. 右上角悬浮卡片优先接管按键
+        if (activePanel != PanelMode.NONE) {
+            if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_MENU) {
+                closeRightPanel()
+                return true
+            }
+            return when (activePanel) {
+                PanelMode.SUB_SYNC -> {
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            handleSyncKeyStep(-1, event?.repeatCount ?: 0); true
+                        }
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            handleSyncKeyStep(+1, event?.repeatCount ?: 0); true
+                        }
+                        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                            resetSyncOffset(); true
+                        }
+                        else -> true
+                    }
                 }
-                KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    drawerSelectedIndex = (drawerSelectedIndex + 1) % drawerRows.size
-                    updateDrawerHighlight()
-                    true
+                PanelMode.SUB_STYLE -> {
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            if (panelRows.isNotEmpty()) {
+                                panelSelectedIndex = (panelSelectedIndex - 1 + panelRows.size) % panelRows.size
+                                updatePanelHighlight()
+                            }
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            if (panelRows.isNotEmpty()) {
+                                panelSelectedIndex = (panelSelectedIndex + 1) % panelRows.size
+                                updatePanelHighlight()
+                            }
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            adjustStyleRow(panelSelectedIndex, -1); true
+                        }
+                        KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                            adjustStyleRow(panelSelectedIndex, +1); true
+                        }
+                        else -> true
+                    }
                 }
-                KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    adjustDrawerRow(drawerSelectedIndex, -1)
-                    true
+                PanelMode.SUB_TRACK, PanelMode.AUDIO, PanelMode.RATIO, PanelMode.EPISODE -> {
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            if (panelRows.isNotEmpty()) {
+                                panelSelectedIndex = (panelSelectedIndex - 1 + panelRows.size) % panelRows.size
+                                updatePanelHighlight()
+                                if (activePanel == PanelMode.RATIO) {
+                                    applyRatioSelection(AspectMode.values()[panelSelectedIndex], closeAfter = false)
+                                }
+                            }
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            if (panelRows.isNotEmpty()) {
+                                panelSelectedIndex = (panelSelectedIndex + 1) % panelRows.size
+                                updatePanelHighlight()
+                                if (activePanel == PanelMode.RATIO) {
+                                    applyRatioSelection(AspectMode.values()[panelSelectedIndex], closeAfter = false)
+                                }
+                            }
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                            when (activePanel) {
+                                PanelMode.SUB_TRACK -> {
+                                    subtitleOptions.getOrNull(panelSelectedIndex)?.let {
+                                        selectSubtitleOption(it, manual = true)
+                                        closeRightPanel()
+                                    }
+                                }
+                                PanelMode.AUDIO -> {
+                                    audioTracks.getOrNull(panelSelectedIndex)?.let { commitAudioSelection(it) }
+                                }
+                                PanelMode.RATIO -> {
+                                    applyRatioSelection(AspectMode.values()[panelSelectedIndex], closeAfter = true)
+                                }
+                                PanelMode.EPISODE -> {
+                                    val targetIdx = panelSelectedIndex
+                                    closeRightPanel()
+                                    if (targetIdx != playlistIndex) switchToEpisode(targetIdx)
+                                }
+                                else -> Unit
+                            }
+                            true
+                        }
+                        else -> true
+                    }
                 }
-                KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    adjustDrawerRow(drawerSelectedIndex, +1)
-                    true
-                }
-                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                    handleDrawerCenterKey()
-                    true
-                }
-                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU -> {
-                    closeSubtitleDrawer()
-                    true
-                }
-                else -> true
+                PanelMode.NONE -> false
             }
         }
 
+        // 2. 自动连播倒计时期间拦截确定/返回
         if (autoNextActive) {
             if (keyCode == KeyEvent.KEYCODE_BACK) {
                 cancelAutoNext()
@@ -1567,19 +1889,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }
 
+        // 3. 底部设置栏模式
         if (capsuleMode) {
-            if (keyCode == KeyEvent.KEYCODE_MENU) {
-                exitCapsuleMode()
-                openSubtitleDrawer()
-                return true
-            }
-            if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+            if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_MENU) {
                 exitCapsuleMode()
                 return true
             }
             return super.onKeyDown(keyCode, event)
         }
 
+        // 4. 正常观影模式（菜单键 = 下键，统一呼出底部栏）
         return when (keyCode) {
             KeyEvent.KEYCODE_DPAD_CENTER,
             KeyEvent.KEYCODE_ENTER,
@@ -1604,12 +1923,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 updateTelemetryText()
                 true
             }
-            KeyEvent.KEYCODE_DPAD_DOWN -> {
-                enterCapsuleMode()
-                true
-            }
+            KeyEvent.KEYCODE_DPAD_DOWN,
             KeyEvent.KEYCODE_MENU -> {
-                openSubtitleDrawer()
+                enterCapsuleMode()
                 true
             }
             KeyEvent.KEYCODE_BACK -> {
@@ -1621,7 +1937,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (!subtitleDrawerOpen && !capsuleMode && isSeekPreviewing && (
+        if (activePanel == PanelMode.SUB_SYNC &&
+            (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
+        ) {
+            syncHoldStartMs = 0L
+            syncStepTextView?.text = "◀ 左键提前(字慢了)    右键推迟(字快了) ▶"
+            return true
+        }
+        if (activePanel == PanelMode.NONE && !capsuleMode && isSeekPreviewing && (
                 keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
                 keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
                 keyCode == KeyEvent.KEYCODE_MEDIA_REWIND ||
@@ -1775,7 +2098,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun saveCurrentProgress(positionMs: Long, durationMs: Long) {
-        if (durationMs <= 0L) return
+        if (durationMs <= 0L && subtitleDelayMs == 0L) return
         AppStore.saveProgress(
             this,
             PlaybackRecord(
@@ -1786,7 +2109,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 positionMs = positionMs,
                 durationMs = durationMs,
                 updatedAt = System.currentTimeMillis(),
-                shortcutJson = shortcut.toJson().toString()
+                shortcutJson = shortcut.toJson().toString(),
+                subtitleDelayMs = subtitleDelayMs
             )
         )
     }
@@ -1800,7 +2124,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun showHudTemporarily() {
-        if (subtitleDrawerOpen) return
+        if (activePanel != PanelMode.NONE) return
         hudLayout.visibility = View.VISIBLE
         handler.removeCallbacks(hideHudRunnable)
         if (!capsuleMode && !isSeekPreviewing) {
