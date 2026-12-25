@@ -63,6 +63,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private lateinit var shortcut: ShortcutItem
+    private val isRemoteSource: Boolean
+        get() = shortcut.type != SourceType.LOCAL
+
     private lateinit var filePath: String
     private lateinit var fileName: String
     private var fileSize: Long = 0L
@@ -135,12 +138,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var staticSubtitleCues: List<SubtitleCue> = emptyList()
     @Volatile private var liveSniffer: MkvLiveSubtitleSniffer? = null
 
-    // 正值 = 字幕推迟（晚出现），负值 = 字幕提前（早出现）；按影片持久化
     private var subtitleDelayMs: Long = 0L
     private var subtitleLoadingNote: String = ""
     private val subtitleLoadGen = AtomicInteger(0)
 
-    // 同步长按加速状态
     private var syncHoldStartMs: Long = 0L
     private var syncLastStepMs: Long = 0L
 
@@ -157,17 +158,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         )
     }
 
-    // 底部胶囊焦点模式
     private var capsuleMode = false
 
-    // 长按左右键加速预览快进/快退
     private var isSeekPreviewing = false
     private var seekBasePosMs = 0
     private var seekAccumDeltaMs = 0
     private var seekHoldStartMs = 0L
     private var seekLastStepTickMs = 0L
 
-    // 自动连播倒计时
     private var autoNextRemainingSec = 0
     private var autoNextActive = false
 
@@ -335,7 +333,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP
             )
-            visibility = if (shortcut.type == SourceType.SMB) View.VISIBLE else View.GONE
+            visibility = if (isRemoteSource) View.VISIBLE else View.GONE
         }
         rootLayout.addView(topTelemetryBar)
 
@@ -398,7 +396,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         seekPreviewBox.addView(seekPreviewHint)
         rootLayout.addView(seekPreviewBox)
 
-        // 底部控制栏（精简为：字幕选择 / 字幕同步 / 字幕样式 / 音轨 / 比例 / 选集）
         hudLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#CC0F1115"))
@@ -627,13 +624,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun buildSubtitleTrackPanel() {
         panelTitleView.text = "字幕选择"
-        // 不再显示“当前：...”重复行，直接用列表打钩表明当前选中项
         panelSubTitleView.visibility = View.GONE
         panelSelectedIndex = subtitleOptions.indexOfFirst { it.id == activeSubtitleOption.id }.coerceAtLeast(0)
 
         subtitleOptions.forEachIndexed { idx, opt ->
             val mark = if (opt.id == activeSubtitleOption.id) "✓ " else "   "
-            // 外挂字幕名通常很长且仅结尾不同：强制单行中间省略（头 + ... + 完整结尾）
             val row = createSimplePanelRow(
                 label = mark + opt.label,
                 isActive = opt.id == activeSubtitleOption.id,
@@ -651,7 +646,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun buildSubtitleSyncPanel() {
         panelTitleView.text = "字幕同步"
-        // 去掉“当前：...”提示行，保持极简紧凑
         panelSubTitleView.visibility = View.GONE
 
         val box = LinearLayout(this).apply {
@@ -1161,13 +1155,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val curPath = filePath
         val curName = fileName
 
-        // 1. 后台扫描同目录外挂字幕
+        // 1. 后台扫描同目录外挂字幕（兼容本地/SMB/FTP/WebDAV）
         Thread {
             try {
-                val src: MediaSource = when (shortcut.type) {
-                    SourceType.LOCAL -> LocalMediaSource()
-                    SourceType.SMB -> SmbMediaSource(shortcut)
-                }
+                val src = MediaSourceFactory.create(shortcut)
                 val parent = MediaPathHelper.parentDir(shortcut.type, curPath)
                 val subs = src.listSubtitles(parent)
                 if (curPath == filePath) {
@@ -1180,18 +1171,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }.start()
 
-        // 2. 后台解析 MKV/MP4 文件头
+        // 2. 后台解析 MKV/MP4 文件头（音轨 + 内嵌字幕轨 + 网络流旁路窃听挂载）
         Thread {
             try {
-                val src: MediaSource = when (shortcut.type) {
-                    SourceType.LOCAL -> LocalMediaSource()
-                    SourceType.SMB -> SmbMediaSource(shortcut)
-                }
+                val src = MediaSourceFactory.create(shortcut)
                 val parsed = MediaHeaderParser.parse(src, curPath, curName)
                 if (curPath == filePath) {
                     headerInfo = parsed
                     val isMkv = MediaFormats.extOf(curName) in setOf("mkv", "webm")
-                    if (shortcut.type == SourceType.SMB && isMkv && parsed.subtitleTracks.any { !it.isGraphic }) {
+                    if (isRemoteSource && isMkv && parsed.subtitleTracks.any { !it.isGraphic }) {
                         val sniffer = MkvLiveSubtitleSniffer(parsed.timecodeScale, parsed.subtitleTracks)
                         liveSniffer = sniffer
                         AdaptiveCacheProxy.setLiveSubtitleSniffer(sniffer, replayCached = true)
@@ -1207,20 +1195,20 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }.start()
 
-        if (shortcut.type == SourceType.LOCAL) {
+        if (!isRemoteSource) {
             prepareMediaPlayer(holder, localFile = File(filePath), httpUrl = null)
             return
         }
 
-        hintText.text = "正在连接 SMB 并启动自适应缓冲代理..."
+        hintText.text = "正在连接 ${shortcut.type.displayName} 并启动自适应缓冲代理..."
         Thread {
             try {
-                val smbSource = SmbMediaSource(shortcut)
-                val exactLen = if (fileSize > 0) fileSize else smbSource.getFileLength(filePath)
-                if (exactLen <= 0) throw IllegalStateException("无法获取 SMB 文件大小")
+                val remoteSource = MediaSourceFactory.create(shortcut)
+                val exactLen = if (fileSize > 0) fileSize else remoteSource.getFileLength(filePath)
+                if (exactLen <= 0) throw IllegalStateException("无法获取远程视频文件大小")
                 val proxyUrl = AdaptiveCacheProxy.startSession(
                     context = this,
-                    source = smbSource,
+                    source = remoteSource,
                     filePath = filePath,
                     fileName = fileName,
                     fileLength = exactLen,
@@ -1235,7 +1223,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 }
             } catch (e: Throwable) {
                 runOnUiThread {
-                    Toast.makeText(this, "打开 SMB 视频失败：${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "打开 ${shortcut.type.displayName} 视频失败：${e.message}", Toast.LENGTH_LONG).show()
                     finish()
                 }
             }
@@ -1271,7 +1259,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         headerInfo.subtitleTracks.forEachIndexed { idx, t ->
             val kind = when {
                 t.isGraphic -> SubtitleSourceKind.EMBEDDED_GRAPHIC_UNSUPPORTED
-                isMp4 || shortcut.type == SourceType.LOCAL -> SubtitleSourceKind.EMBEDDED_LOCAL
+                isMp4 || !isRemoteSource -> SubtitleSourceKind.EMBEDDED_LOCAL
                 else -> SubtitleSourceKind.EMBEDDED_SMB_LIVE
             }
             val prefix = when (kind) {
@@ -1361,10 +1349,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 val name = option.externalName
                 Thread {
                     try {
-                        val src: MediaSource = when (shortcut.type) {
-                            SourceType.LOCAL -> LocalMediaSource()
-                            SourceType.SMB -> SmbMediaSource(shortcut)
-                        }
+                        val src = MediaSourceFactory.create(shortcut)
                         val bytes = src.readSmallFile(path)
                         val text = SmartCharsetDecoder.decode(bytes)
                         val ext = MediaFormats.extOf(name)
@@ -1403,10 +1388,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     try {
                         val isMp4 = MediaFormats.extOf(curName) in setOf("mp4", "m4v", "mov")
                         val cues = if (isMp4) {
-                            val src: MediaSource = when (shortcut.type) {
-                                SourceType.LOCAL -> LocalMediaSource()
-                                SourceType.SMB -> SmbMediaSource(shortcut)
-                            }
+                            val src = MediaSourceFactory.create(shortcut)
                             LocalSubtitleExtractor.extractMp4Track(src, curPath, track.trackNumber)
                         } else {
                             LocalSubtitleExtractor.extractLocalMkvTrack(
@@ -1552,7 +1534,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
 
             mp.setOnInfoListener { _, what, _ ->
-                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START && shortcut.type == SourceType.SMB) {
+                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START && isRemoteSource) {
                     AdaptiveCacheProxy.reportPlayerBufferingStall()
                 }
                 false
@@ -2089,22 +2071,23 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             " | ${formatSyncLabel(subtitleDelayMs)}"
         } else ""
 
-        if (shortcut.type == SourceType.LOCAL) {
+        if (!isRemoteSource) {
             topTelemetryBar.text = "本地直读 | $vCodec $resPart | 音轨: $audioLabel$subSyncTag"
             return
         }
 
+        val protoTag = shortcut.type.displayName
         val stats = AdaptiveCacheProxy.currentStats()
         if (stats == null) {
-            topTelemetryBar.text = "SMB 代理连接中... | $vCodec $resPart | 音轨: $audioLabel$subSyncTag"
+            topTelemetryBar.text = "$protoTag 代理连接中... | $vCodec $resPart | 音轨: $audioLabel$subSyncTag"
         } else {
             val bufMb = stats.bufferedBytes / (1024.0 * 1024.0)
             val maxMb = stats.maxBytes / (1024.0 * 1024.0)
             val speedStr = MediaFormats.formatSpeed(stats.speedBytesPerSec)
             topTelemetryBar.text = String.format(
                 Locale.US,
-                "%s %s | 音轨: %s | 网速: %s | 缓存: %.1f/%.0fMB (%s)%s",
-                vCodec, resPart, audioLabel, speedStr, bufMb, maxMb, stats.tierLabel, subSyncTag
+                "%s | %s %s | 音轨: %s | 网速: %s | 缓存: %.1f/%.0fMB (%s)%s",
+                protoTag, vCodec, resPart, audioLabel, speedStr, bufMb, maxMb, stats.tierLabel, subSyncTag
             )
         }
     }
