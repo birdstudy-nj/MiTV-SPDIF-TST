@@ -86,7 +86,7 @@ class MainActivity : Activity() {
             setTextColor(UiKit.TEXT_PRIMARY)
         })
         titleCol.addView(TextView(this).apply {
-            text = "系统原生内核 · 音频直通 · 自适应抗 VPN 缓冲"
+            text = "系统原生内核 · 音频直通 · SMB / FTP / WebDAV 自适应缓冲"
             textSize = 12f
             setTextColor(UiKit.TEXT_SECONDARY)
         })
@@ -107,7 +107,7 @@ class MainActivity : Activity() {
             topBar.addView(btn)
         }
 
-        addTopBtn("+ 连接 SMB", accent = true) { showAddSmbDialog() }
+        addTopBtn("+ 连接网络源", accent = true) { showAddRemoteDialog() }
         addTopBtn("+ 本地 / U盘") { showLocalFolderPicker() }
         addTopBtn("扫码配置") { showQrConfigDialog() }
         addTopBtn("设置") { showSettingsDialog() }
@@ -144,7 +144,7 @@ class MainActivity : Activity() {
         })
 
         emptyHint = TextView(this).apply {
-            text = "首页还没有快捷文件夹。\n点上方【+ 连接 SMB】测试进入目录后，再点【保存并钉到首页】即可将常用电影目录固定在此。"
+            text = "首页还没有快捷文件夹。\n点上方【+ 连接网络源】（SMB / FTP / WebDAV）或【扫码配置】进入目录后，再点【保存并钉到首页】即可固定常用目录。"
             textSize = 16f
             setTextColor(UiKit.TEXT_SECONDARY)
             gravity = Gravity.CENTER
@@ -181,7 +181,7 @@ class MainActivity : Activity() {
         root.addView(gridView)
 
         root.addView(TextView(this).apply {
-            text = "提示：选中卡片按【确定键】进入，按【菜单键 / 长按确定】可测试、重命名或删除"
+            text = "提示：选中卡片按【确定键】进入，按【菜单键 / 长按确定】可测试、编辑、重命名或删除"
             textSize = 12f
             setTextColor(UiKit.TEXT_MUTED)
             setPadding(0, UiKit.dp(this@MainActivity, 8), 0, 0)
@@ -190,20 +190,15 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
-    /**
-     * 在 dispatchKeyEvent 层可靠拦截电视遥控器【菜单键】，避免被 GridView 或电视 ROM 吞掉
-     */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
             (event.keyCode == KeyEvent.KEYCODE_MENU || event.keyCode == KeyEvent.KEYCODE_INFO)
         ) {
             val focused = currentFocus
-            // 1. 焦点在「最近观看」某张卡片上
             if (focused?.tag is PlaybackRecord) {
                 showRecentMenu(focused.tag as PlaybackRecord)
                 return true
             }
-            // 2. 焦点在「我的快捷文件夹」网格内
             if (gridView.isFocused || gridView.hasFocus()) {
                 val pos = gridView.selectedItemPosition.takeIf { it in shortcuts.indices }
                     ?: lastSelectedGridPos.takeIf { it in shortcuts.indices }
@@ -370,10 +365,9 @@ class MainActivity : Activity() {
                 }
 
                 val badgeText = when (item.type) {
-                    SourceType.SMB -> {
-                        val ver = item.negotiatedDialect.ifBlank { "AUTO" }
-                        "SMB · $ver"
-                    }
+                    SourceType.SMB -> "SMB · ${item.negotiatedDialect.ifBlank { "AUTO" }}"
+                    SourceType.FTP -> "FTP"
+                    SourceType.WEBDAV -> "WebDAV"
                     SourceType.LOCAL -> {
                         val isUsb = !StorageHelper.isInternalPath(item.path)
                         if (isUsb) {
@@ -387,6 +381,8 @@ class MainActivity : Activity() {
                 val badgeColor = when {
                     !isLocalOnline -> UiKit.TEXT_MUTED
                     item.type == SourceType.SMB -> UiKit.ACCENT_BLUE
+                    item.type == SourceType.FTP -> Color.parseColor("#7E57C2")
+                    item.type == SourceType.WEBDAV -> Color.parseColor("#EF6C00")
                     else -> UiKit.ACCENT_GREEN
                 }
 
@@ -435,7 +431,7 @@ class MainActivity : Activity() {
         startActivity(intent)
     }
 
-    private fun openTemporarySmb(item: ShortcutItem) {
+    private fun openTemporaryRemote(item: ShortcutItem) {
         val intent = Intent(this, BrowserActivity::class.java).apply {
             putExtra("shortcut_json", item.toJson().toString())
         }
@@ -444,17 +440,17 @@ class MainActivity : Activity() {
 
     private fun showShortcutMenu(item: ShortcutItem) {
         val options = mutableListOf("打开目录", "重命名快捷方式", "删除快捷方式")
-        if (item.type == SourceType.SMB) {
-            options.add(1, "测试 SMB 连接")
-            options.add(2, "编辑 SMB 账号/IP")
+        if (item.type != SourceType.LOCAL) {
+            options.add(1, "测试 ${item.type.displayName} 连接")
+            options.add(2, "编辑服务器配置")
         }
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(item.name)
             .setItems(options.toTypedArray()) { _, which ->
                 when (options[which]) {
                     "打开目录" -> openShortcut(item)
-                    "测试 SMB 连接" -> runQuickSmbTest(item)
-                    "编辑 SMB 账号/IP" -> showAddSmbDialog(item)
+                    "测试 ${item.type.displayName} 连接" -> runQuickRemoteTest(item)
+                    "编辑服务器配置" -> showAddRemoteDialog(item)
                     "重命名快捷方式" -> showRenameDialog(item)
                     "删除快捷方式" -> {
                         AppStore.deleteShortcut(this, item.id)
@@ -466,11 +462,11 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun runQuickSmbTest(item: ShortcutItem) {
-        Toast.makeText(this, "正在自动探测 SMB 3.0 → 2.0 → 1.0...", Toast.LENGTH_SHORT).show()
+    private fun runQuickRemoteTest(item: ShortcutItem) {
+        Toast.makeText(this, "正在测试 ${item.type.displayName} 连接...", Toast.LENGTH_SHORT).show()
         Thread {
-            val res = SmbMediaSource.testConnection(item)
-            if (res.success && res.negotiatedDialect != null) {
+            val res = MediaSourceFactory.testConnection(item)
+            if (res.success && res.negotiatedDialect != null && item.type == SourceType.SMB) {
                 AppStore.addOrUpdateShortcut(this, item.copy(negotiatedDialect = res.negotiatedDialect.name))
             }
             runOnUiThread {
@@ -502,7 +498,17 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun showAddSmbDialog(editing: ShortcutItem? = null) {
+    /**
+     * 统一网络源连接弹窗：支持 SMB（自动探测3.0/2.0/1.0）、FTP 与 WebDAV，测试通过直接进入目录浏览
+     */
+    private fun showAddRemoteDialog(editing: ShortcutItem? = null) {
+        val remoteTypes = listOf(SourceType.SMB, SourceType.FTP, SourceType.WEBDAV)
+        val remoteLabels = listOf(
+            "SMB 共享（自动探测 3.0 → 2.0 → 1.0）",
+            "FTP 服务器（UTF-8 / 被动模式）",
+            "WebDAV（兼容 Alist / NAS / HTTPS）"
+        )
+
         val scroll = ScrollView(this)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -510,9 +516,22 @@ class MainActivity : Activity() {
             setPadding(UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16))
         }
 
+        val protoSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, remoteLabels)
+            val initIdx = remoteTypes.indexOf(editing?.type ?: SourceType.SMB).coerceAtLeast(0)
+            setSelection(initIdx)
+            isEnabled = editing == null
+        }
+
         val nameInput = if (editing != null) UiKit.darkEditText(this, "快捷名称", editing.name) else null
+        val hostLabel = UiKit.fieldLabel(this, "主机 IP *")
         val hostInput = UiKit.darkEditText(this, "服务器 IP，如 192.168.1.9", editing?.host ?: "")
-        val portInput = UiKit.darkEditText(this, "默认 445", (editing?.port ?: 445).toString()).apply {
+        val portLabel = UiKit.fieldLabel(this, "端口")
+        val portInput = UiKit.darkEditText(
+            this,
+            "默认 445",
+            (editing?.port?.takeIf { it > 0 } ?: 445).toString()
+        ).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
         }
         val userInput = UiKit.darkEditText(this, "用户名（匿名访客可留空）", editing?.username ?: "")
@@ -521,21 +540,76 @@ class MainActivity : Activity() {
         }
 
         val statusView = TextView(this).apply {
-            text = "系统将自动探测 SMB 3.0 → 2.0 → 1.0；测试成功后直接进入浏览，进入目标目录再点【保存并钉到首页】。"
             textSize = 13f
             setTextColor(UiKit.TEXT_SECONDARY)
             setPadding(0, UiKit.dp(this@MainActivity, 6), 0, UiKit.dp(this@MainActivity, 12))
         }
 
+        fun applyProtoUi(type: SourceType, resetPort: Boolean) {
+            when (type) {
+                SourceType.SMB -> {
+                    hostLabel.text = "服务器 IP / 主机名 *"
+                    hostInput.hint = "例如 192.168.1.9"
+                    portLabel.visibility = View.VISIBLE
+                    portInput.visibility = View.VISIBLE
+                    if (resetPort) portInput.setText("445")
+                    statusView.text = "自动探测 SMB 3.0 → 2.0 → 1.0；测试成功后直接进入浏览，进入目标目录再点【保存并钉到首页】。"
+                }
+                SourceType.FTP -> {
+                    hostLabel.text = "FTP 服务器 IP / 主机名 *"
+                    hostInput.hint = "例如 192.168.1.9"
+                    portLabel.visibility = View.VISIBLE
+                    portInput.visibility = View.VISIBLE
+                    if (resetPort) portInput.setText("21")
+                    statusView.text = "默认 UTF-8 与被动模式；测试成功后直接进入目录浏览。"
+                }
+                SourceType.WEBDAV -> {
+                    hostLabel.text = "WebDAV 完整服务地址 *"
+                    hostInput.hint = "例如 http://192.168.1.9:5244/dav"
+                    portLabel.visibility = View.GONE
+                    portInput.visibility = View.GONE
+                    statusView.text = "支持 HTTP 与自签名 HTTPS（兼容 Alist / 群晖 / 飞牛）；测试成功后直接进入目录浏览。"
+                }
+                SourceType.LOCAL -> Unit
+            }
+        }
+
+        var spinnerInitialized = false
+        protoSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val chosen = remoteTypes[position]
+                applyProtoUi(chosen, resetPort = spinnerInitialized && editing == null)
+                spinnerInitialized = true
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        applyProtoUi(editing?.type ?: SourceType.SMB, resetPort = false)
+
         fun buildDraft(negotiated: String = editing?.negotiatedDialect ?: ""): ShortcutItem {
-            val host = hostInput.text.toString().trim()
-            val label = nameInput?.text?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: host
+            val selectedType = editing?.type ?: remoteTypes[protoSpinner.selectedItemPosition]
+            val rawHost = hostInput.text.toString().trim()
+            val finalHost = if (selectedType == SourceType.WEBDAV) {
+                WebDavMediaSource.normalizeBaseUrl(rawHost)
+            } else rawHost
+            val defaultPort = when (selectedType) {
+                SourceType.FTP -> 21
+                SourceType.SMB -> 445
+                else -> 0
+            }
+            val finalPort = if (selectedType == SourceType.WEBDAV) 0
+            else (portInput.text.toString().trim().toIntOrNull()?.takeIf { it > 0 } ?: defaultPort)
+
+            val defaultName = if (selectedType == SourceType.WEBDAV) {
+                finalHost.substringAfter("://").substringBefore("/").ifBlank { "WebDAV" }
+            } else finalHost
+            val label = nameInput?.text?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: defaultName
+
             return ShortcutItem(
                 id = editing?.id ?: java.util.UUID.randomUUID().toString(),
                 name = label,
-                type = SourceType.SMB,
-                host = host,
-                port = portInput.text.toString().trim().toIntOrNull() ?: 445,
+                type = selectedType,
+                host = finalHost,
+                port = finalPort,
                 share = editing?.share ?: "",
                 username = userInput.text.toString().trim(),
                 password = passInput.text.toString(),
@@ -545,13 +619,15 @@ class MainActivity : Activity() {
             )
         }
 
+        container.addView(UiKit.fieldLabel(this, "协议类型"))
+        container.addView(protoSpinner)
         if (nameInput != null) {
             container.addView(UiKit.fieldLabel(this, "快捷名称"))
             container.addView(nameInput)
         }
-        container.addView(UiKit.fieldLabel(this, "主机 IP *"))
+        container.addView(hostLabel)
         container.addView(hostInput)
-        container.addView(UiKit.fieldLabel(this, "端口"))
+        container.addView(portLabel)
         container.addView(portInput)
         container.addView(UiKit.fieldLabel(this, "用户名"))
         container.addView(userInput)
@@ -560,7 +636,7 @@ class MainActivity : Activity() {
         container.addView(statusView)
 
         val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(if (editing == null) "连接 SMB 服务器" else "编辑 SMB 快捷方式")
+            .setTitle(if (editing == null) "连接网络服务器" else "编辑 ${editing.type.displayName} 配置")
             .setView(scroll.apply { addView(container) })
             .create()
 
@@ -577,13 +653,13 @@ class MainActivity : Activity() {
             val draft = buildDraft()
             if (draft.host.isBlank()) {
                 statusView.setTextColor(Color.parseColor("#EF9A9A"))
-                statusView.text = "请先填写服务器 IP 地址"
+                statusView.text = "请先填写服务器地址"
                 return@tvButton
             }
             statusView.setTextColor(UiKit.ACCENT_ORANGE)
-            statusView.text = "正在自动探测 SMB 3.0 → 2.0 → 1.0..."
+            statusView.text = "正在测试 ${draft.type.displayName} 连接..."
             Thread {
-                val res = SmbMediaSource.testConnection(draft)
+                val res = MediaSourceFactory.testConnection(draft)
                 runOnUiThread {
                     if (res.success) {
                         val ready = draft.copy(negotiatedDialect = res.negotiatedDialect?.name ?: "")
@@ -595,7 +671,7 @@ class MainActivity : Activity() {
                             openShortcut(ready)
                         } else {
                             dialog.dismiss()
-                            openTemporarySmb(ready)
+                            openTemporaryRemote(ready)
                         }
                     } else {
                         statusView.setTextColor(Color.parseColor("#EF9A9A"))
@@ -757,10 +833,10 @@ class MainActivity : Activity() {
         val server = WebConfigServer(
             context = this,
             onDataChanged = { runOnUiThread { refreshGrid() } },
-            onOpenSmbOnTv = { readySmb ->
+            onOpenRemoteOnTv = { readyRemote ->
                 runOnUiThread {
                     qrDialog?.dismiss()
-                    openTemporarySmb(readySmb)
+                    openTemporaryRemote(readyRemote)
                 }
             }
         )
@@ -795,7 +871,7 @@ class MainActivity : Activity() {
         })
 
         box.addView(TextView(this).apply {
-            text = "在手机输入 SMB 信息点测试后，电视将自动进入目录浏览。"
+            text = "支持手机输入 SMB / FTP / WebDAV 并测试直达电视浏览。"
             textSize = 12f
             gravity = Gravity.CENTER
             setTextColor(UiKit.TEXT_SECONDARY)
@@ -816,6 +892,7 @@ class MainActivity : Activity() {
     private fun showSettingsDialog() {
         val settings = AppStore.getSettings(this)
         val writableUsbs = StorageHelper.detectWritableUsbCacheDirs(this)
+        val hasDefaultKey = BuildConfig.DEFAULT_TMDB_API_KEY.isNotBlank()
 
         val usbOptions = mutableListOf("自动探测外接 U 盘（无 U 盘仅用纯内存，不写内置闪存）" to "")
         writableUsbs.forEach { dir ->
@@ -839,8 +916,9 @@ class MainActivity : Activity() {
             setSelection(idx)
         }
 
-        val tmdbKeyInput = UiKit.darkEditText(this, "输入 TMDB API Key（不内置于源码）", settings.tmdbApiKey)
-        val tmdbProxyInput = UiKit.darkEditText(this, "自定义反代域名（可选）", settings.tmdbProxyHost)
+        val tmdbHint = if (hasDefaultKey) "已内置默认 Key（留空即用默认，填入则覆盖）" else "输入你自己的 TMDB API Key"
+        val tmdbKeyInput = UiKit.darkEditText(this, tmdbHint, settings.tmdbApiKey)
+        val tmdbProxyInput = UiKit.darkEditText(this, "自定义反代域名（可选，如 https://api.tmdb.org）", settings.tmdbProxyHost)
 
         container.addView(UiKit.fieldLabel(this, "第 3 档 300MB 抗 VPN 缓存盘（仅允许外接 U 盘）"))
         container.addView(usbSpinner)
@@ -851,7 +929,7 @@ class MainActivity : Activity() {
             setPadding(0, UiKit.dp(this@MainActivity, 6), 0, UiKit.dp(this@MainActivity, 14))
         })
 
-        container.addView(UiKit.fieldLabel(this, "TMDB API Key（V4 按需影片信息）"))
+        container.addView(UiKit.fieldLabel(this, "TMDB API Key（按需影片信息）"))
         container.addView(tmdbKeyInput)
         container.addView(UiKit.fieldLabel(this, "TMDB 反代域名（可选）"))
         container.addView(tmdbProxyInput)
@@ -869,7 +947,7 @@ class MainActivity : Activity() {
 
         btnRow.addView(UiKit.tvButton(this, "一键清理缓存") {
             val n = StorageHelper.cleanAllTempCaches(this)
-            Toast.makeText(this, "已清理 $n 个临时缓存文件", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已清理 $n 个临时缓存文件（含字幕与海报缓存）", Toast.LENGTH_SHORT).show()
         })
 
         btnRow.addView(UiKit.tvButton(this, "保存设置", normalColor = UiKit.ACCENT_BLUE) {
