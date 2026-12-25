@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class WebConfigServer(
     private val context: Context,
     private val onDataChanged: () -> Unit,
-    private val onOpenSmbOnTv: (ShortcutItem) -> Unit
+    private val onOpenRemoteOnTv: (ShortcutItem) -> Unit
 ) {
     private var serverSocket: ServerSocket? = null
     private val running = AtomicBoolean(false)
@@ -104,18 +104,23 @@ class WebConfigServer(
                 method == "GET" && path == "/api/state" -> {
                     val resp = JSONObject().apply {
                         val arr = JSONArray()
-                        AppStore.getShortcuts(context).forEach { arr.put(it.toJson()) }
+                        AppStore.getShortcuts(context).forEach {
+                            val o = it.toJson()
+                            o.put("displaySubtitle", it.subtitle())
+                            arr.put(o)
+                        }
                         put("shortcuts", arr)
                         val s = AppStore.getSettings(context)
                         put("tmdbApiKey", s.tmdbApiKey)
                         put("tmdbProxyHost", s.tmdbProxyHost)
+                        put("hasDefaultTmdbKey", BuildConfig.DEFAULT_TMDB_API_KEY.isNotBlank())
                     }
                     sendResponse(output, "200 OK", "application/json; charset=utf-8", resp.toString())
                 }
                 method == "POST" && path == "/api/test-and-open" -> {
                     val json = JSONObject(bodyStr)
-                    val probe = parseSmbFromJson(json)
-                    val res = SmbMediaSource.testConnection(probe)
+                    val probe = parseRemoteFromJson(json)
+                    val res = MediaSourceFactory.testConnection(probe)
                     val out = JSONObject().apply {
                         put("success", res.success)
                         put("message", res.message)
@@ -125,7 +130,7 @@ class WebConfigServer(
                             dialect = SmbDialect.AUTO,
                             negotiatedDialect = res.negotiatedDialect?.name ?: ""
                         )
-                        onOpenSmbOnTv(readyItem)
+                        onOpenRemoteOnTv(readyItem)
                     }
                     sendResponse(output, "200 OK", "application/json; charset=utf-8", out.toString())
                 }
@@ -160,13 +165,25 @@ class WebConfigServer(
         }
     }
 
-    private fun parseSmbFromJson(json: JSONObject): ShortcutItem {
-        val host = json.optString("host").trim()
+    private fun parseRemoteFromJson(json: JSONObject): ShortcutItem {
+        val type = SourceType.fromName(json.optString("type", "SMB"))
+        val rawHost = json.optString("host").trim()
+        val finalHost = if (type == SourceType.WEBDAV) WebDavMediaSource.normalizeBaseUrl(rawHost) else rawHost
+        val defaultPort = when (type) {
+            SourceType.FTP -> 21
+            SourceType.SMB -> 445
+            else -> 0
+        }
+        val portVal = if (type == SourceType.WEBDAV) 0 else (json.optInt("port", defaultPort).takeIf { it > 0 } ?: defaultPort)
+        val label = when (type) {
+            SourceType.WEBDAV -> finalHost.substringAfter("://").substringBefore("/").ifBlank { "WebDAV" }
+            else -> finalHost
+        }
         return ShortcutItem(
-            name = host,
-            type = SourceType.SMB,
-            host = host,
-            port = json.optInt("port", 445).takeIf { it > 0 } ?: 445,
+            name = label,
+            type = type,
+            host = finalHost,
+            port = portVal,
             share = "",
             username = json.optString("username").trim(),
             password = json.optString("password"),
@@ -210,21 +227,31 @@ body{background:#0f1115;color:#f5f7fa;font-family:-apple-system,sans-serif;margi
 .card{background:#1b1f27;border:1px solid #2a303c;border-radius:10px;padding:16px;margin-bottom:14px}
 h2{margin:0 0 12px;font-size:18px;color:#fff}
 label{display:block;font-size:13px;color:#9aa4b2;margin:8px 0 4px}
-input{width:100%;box-sizing:border-box;padding:10px;border-radius:6px;border:1px solid #333b4a;background:#12151c;color:#fff;font-size:15px}
+input,select{width:100%;box-sizing:border-box;padding:10px;border-radius:6px;border:1px solid #333b4a;background:#12151c;color:#fff;font-size:15px}
 .row{display:flex;gap:10px;margin-top:12px}
 button{flex:1;padding:11px;border:none;border-radius:6px;font-size:15px;color:#fff;background:#2979ff;cursor:pointer}
 button.del{flex:0 0 auto;background:#c62828;padding:6px 12px;font-size:13px}
 #msg{margin-top:10px;font-size:14px;color:#80cbc4;white-space:pre-wrap}
 .tip{font-size:12px;color:#9aa4b2;margin-top:6px}
 .item{display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid #2a303c}
-.sub{font-size:12px;color:#9aa4b2}
+.sub{font-size:12px;color:#9aa4b2;word-break:break-all}
 </style>
 </head>
 <body>
 <div class="card">
-  <h2>连接 SMB 服务器（自动探测 3.0/2.0/1.0）</h2>
-  <label>服务器 IP / 主机名 *</label><input id="host" placeholder="192.168.1.9">
-  <label>端口（默认 445）</label><input id="port" type="number" value="445">
+  <h2>连接网络服务器（SMB / FTP / WebDAV）</h2>
+  <label>协议类型</label>
+  <select id="proto" onchange="onProtoChange()">
+    <option value="SMB">SMB 共享（自动探测 3.0 → 2.0 → 1.0）</option>
+    <option value="FTP">FTP 服务器（UTF-8 / 被动模式）</option>
+    <option value="WEBDAV">WebDAV（兼容 Alist / NAS / HTTPS）</option>
+  </select>
+  <label id="hostLabel">服务器 IP / 主机名 *</label>
+  <input id="host" placeholder="192.168.1.9">
+  <div id="portWrap">
+    <label>端口</label>
+    <input id="port" type="number" value="445">
+  </div>
   <label>用户名（匿名访问留空）</label><input id="username">
   <label>密码</label><input id="password" type="password">
   <div class="row">
@@ -235,9 +262,10 @@ button.del{flex:0 0 auto;background:#c62828;padding:6px 12px;font-size:13px}
 </div>
 
 <div class="card">
-  <h2>TMDB 配置（预留 V4 按需影片信息）</h2>
-  <label>TMDB API Key</label><input id="tmdbKey" placeholder="输入你自己的 TMDB Key">
-  <label>自定义反代域名（可选）</label><input id="tmdbProxy" placeholder="例如 https://api.tmdb.org">
+  <h2>TMDB 影片信息配置</h2>
+  <div id="tmdbHint" class="tip">按需查询电影海报、评分与简介</div>
+  <label>TMDB API Key（可选，填入后覆盖内置默认 Key）</label><input id="tmdbKey" placeholder="留空即使用内置默认 Key">
+  <label>自定义反代域名（可选，解决直连超时）</label><input id="tmdbProxy" placeholder="例如 https://api.tmdb.org">
   <div class="row"><button onclick="saveSettings()">保存设置</button></div>
 </div>
 
@@ -247,14 +275,38 @@ button.del{flex:0 0 auto;background:#c62828;padding:6px 12px;font-size:13px}
 </div>
 
 <script>
+function onProtoChange(){
+  const p = document.getElementById('proto').value;
+  const hl = document.getElementById('hostLabel');
+  const h = document.getElementById('host');
+  const pw = document.getElementById('portWrap');
+  const pt = document.getElementById('port');
+  if(p === 'SMB'){
+    hl.innerText = '服务器 IP / 主机名 *';
+    h.placeholder = '192.168.1.9';
+    pw.style.display = 'block';
+    pt.value = '445';
+  } else if(p === 'FTP'){
+    hl.innerText = 'FTP 服务器 IP / 主机名 *';
+    h.placeholder = '192.168.1.9';
+    pw.style.display = 'block';
+    pt.value = '21';
+  } else {
+    hl.innerText = 'WebDAV 完整地址 *';
+    h.placeholder = 'http://192.168.1.9:5244/dav';
+    pw.style.display = 'none';
+  }
+}
 async function testAndOpen(){
+  const p = document.getElementById('proto').value;
   document.getElementById('msg').style.color = '#ffa726';
-  document.getElementById('msg').innerText = '正在自动探测 SMB 3.0 → 2.0 → 1.0...';
+  document.getElementById('msg').innerText = '正在测试 ' + p + ' 连接...';
   const r = await fetch('/api/test-and-open',{
     method:'POST',
     body:JSON.stringify({
+      type: p,
       host: document.getElementById('host').value,
-      port: parseInt(document.getElementById('port').value || '445'),
+      port: parseInt(document.getElementById('port').value || '0'),
       username: document.getElementById('username').value,
       password: document.getElementById('password').value
     })
@@ -279,10 +331,13 @@ async function loadState(){
   const d = await r.json();
   document.getElementById('tmdbKey').value = d.tmdbApiKey || '';
   document.getElementById('tmdbProxy').value = d.tmdbProxyHost || '';
+  document.getElementById('tmdbHint').innerText = d.hasDefaultTmdbKey
+    ? '状态：已内置默认 TMDB Key（留空即可直接使用，填入则优先用自定义 Key）'
+    : '状态：未内置默认 Key，如需查询电影简介请在此填入 TMDB API Key';
   const el = document.getElementById('list');
   if(!d.shortcuts.length){ el.innerText = '暂无快捷方式'; return; }
   el.innerHTML = d.shortcuts.map(x =>
-    '<div class="item"><div><div>' + x.name + '</div><div class="sub">' + x.type + ' · ' + (x.host ? (x.host + '/' + x.path) : x.path) + '</div></div>' +
+    '<div class="item"><div><div>' + x.name + '</div><div class="sub">' + x.type + ' · ' + (x.displaySubtitle || x.path) + '</div></div>' +
     '<button class="del" onclick="delItem(\'' + x.id + '\')">删除</button></div>'
   ).join('');
 }
