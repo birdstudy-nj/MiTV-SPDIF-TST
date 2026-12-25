@@ -18,23 +18,25 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
-import android.view.WindowManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private data class AudioTrackOption(
-        val mediaPlayerIndex: Int, // -1 表示文件头解析到了，但当前设备系统内核未暴露该轨道
+        val mediaPlayerIndex: Int,
         val label: String,
         val shortFormat: String,
         val isUnknownFallback: Boolean = false
@@ -48,8 +50,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private val playlist = mutableListOf<PlaylistItem>()
     private var playlistIndex = 0
 
+    // 主视图
     private lateinit var rootLayout: FrameLayout
     private lateinit var surfaceView: SurfaceView
+    private lateinit var subtitleOverlay: SubtitleOverlayView
     private lateinit var topTelemetryBar: TextView
     private lateinit var alertBanner: TextView
     private lateinit var seekPreviewBox: LinearLayout
@@ -57,6 +61,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var seekPreviewTarget: TextView
     private lateinit var seekPreviewHint: TextView
 
+    // 底部 HUD 与胶囊
     private lateinit var hudLayout: LinearLayout
     private lateinit var titleText: TextView
     private lateinit var hintText: TextView
@@ -64,11 +69,22 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var totalTimeText: TextView
     private lateinit var seekBar: SeekBar
     private lateinit var capsuleRow: LinearLayout
+    private lateinit var subtitleBtn: Button
     private lateinit var audioBtn: Button
     private lateinit var ratioBtn: Button
     private lateinit var episodeBtn: Button
     private lateinit var restartBtn: Button
 
+    // 右侧字幕实时调节抽屉
+    private lateinit var subtitleDrawer: LinearLayout
+    private lateinit var drawerScroll: ScrollView
+    private lateinit var drawerSubtitleStatus: TextView
+    private val drawerRows = mutableListOf<LinearLayout>()
+    private val drawerValueViews = mutableListOf<TextView>()
+    private var subtitleDrawerOpen = false
+    private var drawerSelectedIndex = 0
+
+    // 播放器状态
     private var mediaPlayer: MediaPlayer? = null
     private var surfaceReady = false
     private var isPrepared = false
@@ -76,20 +92,48 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var videoHeight = 0
     private var aspectMode = AspectMode.ORIGINAL
 
-    @Volatile
-    private var headerInfo: MediaHeaderInfo = MediaHeaderInfo()
+    // 音轨与文件头元数据
+    @Volatile private var headerInfo: MediaHeaderInfo = MediaHeaderInfo()
     private val audioTracks = mutableListOf<AudioTrackOption>()
     private var selectedAudioMpIndex: Int = -1
     private var rawTrackSummary: String = ""
 
+    // 字幕引擎状态
+    private var subtitleSettings: SubtitleSettings = SubtitleSettings()
+    private val subtitleOptions = mutableListOf<SubtitleTrackOption>()
+    private var activeSubtitleOption: SubtitleTrackOption = SubtitleTrackOption("off", "关闭字幕", SubtitleSourceKind.OFF)
+    private var userManuallyPickedSubtitle = false
+    private var externalSubEntries: List<MediaEntry> = emptyList()
+    @Volatile private var staticSubtitleCues: List<SubtitleCue> = emptyList()
+    @Volatile private var liveSniffer: MkvLiveSubtitleSniffer? = null
+    private var subtitleSyncOffsetMs: Long = 0L
+    private var subtitleLoadingNote: String = ""
+    private val subtitleLoadGen = AtomicInteger(0)
+
+    private val previewCues: List<SubtitleCue> by lazy {
+        listOf(
+            SubtitleCue(
+                startMs = 0L,
+                endMs = Long.MAX_VALUE,
+                lines = listOf(
+                    SubtitleLine(listOf(SubtitleSpan("实时字幕预览（中文大）", null, 1.0f))),
+                    SubtitleLine(listOf(SubtitleSpan("Real-time Bilingual Subtitle Preview", 0xFFFFE082.toInt(), 0.72f)))
+                )
+            )
+        )
+    }
+
+    // 底部胶囊焦点模式
     private var capsuleMode = false
 
+    // 长按左右键加速预览
     private var isSeekPreviewing = false
     private var seekBasePosMs = 0
     private var seekAccumDeltaMs = 0
     private var seekHoldStartMs = 0L
     private var seekLastStepTickMs = 0L
 
+    // 自动连播倒计时
     private var autoNextRemainingSec = 0
     private var autoNextActive = false
 
@@ -103,9 +147,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private val hideAlertRunnable = Runnable {
-        if (!autoNextActive) {
-            alertBanner.visibility = View.GONE
-        }
+        if (!autoNextActive) alertBanner.visibility = View.GONE
     }
 
     private val commitSeekFallbackRunnable = Runnable {
@@ -133,6 +175,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    // 字幕高频刷新循环（150ms，保证时间同步微调灵敏）
+    private val subtitleTickRunnable = object : Runnable {
+        override fun run() {
+            renderSubtitlesNow()
+            handler.postDelayed(this, 150)
+        }
+    }
+
+    // 进度条与状态栏循环（600ms）
     private val tickRunnable = object : Runnable {
         override fun run() {
             val mp = mediaPlayer
@@ -158,6 +209,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
             updateTelemetryText()
+            if (subtitleDrawerOpen) refreshDrawerValues()
             handler.postDelayed(this, 600)
         }
     }
@@ -187,6 +239,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             return
         }
         shortcut = resolved
+        subtitleSettings = AppStore.getSubtitleSettings(this)
 
         val plJson = intent.getStringExtra("playlist_json")
         if (!plJson.isNullOrBlank()) {
@@ -224,6 +277,17 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         rootLayout.addView(surfaceView)
 
+        // 自绘字幕透明画布（覆盖在视频正上方、HUD 下方）
+        subtitleOverlay = SubtitleOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            updateSettings(subtitleSettings)
+        }
+        rootLayout.addView(subtitleOverlay)
+
+        // 顶部状态条
         topTelemetryBar = TextView(this).apply {
             text = "正在准备播放..."
             textSize = 13f
@@ -244,6 +308,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         rootLayout.addView(topTelemetryBar)
 
+        // 轻量提示横幅
         alertBanner = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.WHITE)
@@ -265,6 +330,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         rootLayout.addView(alertBanner)
 
+        // 居中快进/快退预览盒
         seekPreviewBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -303,6 +369,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         seekPreviewBox.addView(seekPreviewHint)
         rootLayout.addView(seekPreviewBox)
 
+        // 底部自绘控制栏
         hudLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#CC0F1115"))
@@ -329,7 +396,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         hudLayout.addView(titleText)
 
         hintText = TextView(this).apply {
-            text = "确定:暂停  左右短/长按:加速快进退  上键:状态条  下/菜单键:音轨与设置  返回:退出"
+            text = "确定:暂停  左右短/长按:加速快进退  上键:状态条  下键:菜单  菜单键:字幕调节  返回:退出"
             textSize = 12f
             setTextColor(UiKit.TEXT_SECONDARY)
             setPadding(0, UiKit.dp(this@PlayerActivity, 4), 0, UiKit.dp(this@PlayerActivity, 10))
@@ -379,6 +446,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             setPadding(0, UiKit.dp(this@PlayerActivity, 12), 0, 0)
         }
 
+        subtitleBtn = createCapsuleButton("字幕：探测中") {
+            exitCapsuleMode()
+            openSubtitleDrawer()
+        }
         audioBtn = createCapsuleButton("音轨：探测中") { showAudioTrackDialog() }
         ratioBtn = createCapsuleButton("比例：${aspectMode.label}") { cycleAspectRatio() }
         episodeBtn = createCapsuleButton("选集 (${playlistIndex + 1}/${playlist.size})") { showEpisodeDialog() }
@@ -388,6 +459,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             showAlertBanner("已从头开始播放")
         }
 
+        capsuleRow.addView(subtitleBtn)
         capsuleRow.addView(audioBtn)
         capsuleRow.addView(ratioBtn)
         if (playlist.size > 1) capsuleRow.addView(episodeBtn)
@@ -396,7 +468,273 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         hudLayout.addView(capsuleRow)
         rootLayout.addView(hudLayout)
+
+        // 右侧半透明字幕调节抽屉（占右侧 34% 宽度，左侧画面与字幕实时预览无遮挡）
+        setupSubtitleDrawer()
+        rootLayout.addView(subtitleDrawer)
+
         setContentView(rootLayout)
+    }
+
+    private fun setupSubtitleDrawer() {
+        val drawerWidth = (resources.displayMetrics.widthPixels * 0.34f)
+            .toInt()
+            .coerceIn(UiKit.dp(this, 300), UiKit.dp(this, 460))
+
+        subtitleDrawer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#E612161F"))
+            setPadding(
+                UiKit.dp(this@PlayerActivity, 18),
+                UiKit.dp(this@PlayerActivity, 18),
+                UiKit.dp(this@PlayerActivity, 18),
+                UiKit.dp(this@PlayerActivity, 14)
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                drawerWidth,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.END
+            )
+            visibility = View.GONE
+        }
+
+        subtitleDrawer.addView(TextView(this).apply {
+            text = "字幕实时调节"
+            textSize = 20f
+            setTextColor(UiKit.TEXT_PRIMARY)
+        })
+
+        drawerSubtitleStatus = TextView(this).apply {
+            text = "当前：关闭"
+            textSize = 12f
+            setTextColor(UiKit.ACCENT_GREEN)
+            setPadding(0, UiKit.dp(this@PlayerActivity, 4), 0, UiKit.dp(this@PlayerActivity, 10))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        subtitleDrawer.addView(drawerSubtitleStatus)
+
+        drawerScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val labels = listOf(
+            "字幕轨道",
+            "时间同步 (±0.5s)",
+            "精细同步 (±0.1s)",
+            "文字大小",
+            "垂直位置",
+            "文字颜色",
+            "文字描边",
+            "文字背景",
+            "ASS 样式保留"
+        )
+
+        drawerRows.clear()
+        drawerValueViews.clear()
+        labels.forEachIndexed { idx, label ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(
+                    UiKit.dp(this@PlayerActivity, 12),
+                    UiKit.dp(this@PlayerActivity, 11),
+                    UiKit.dp(this@PlayerActivity, 12),
+                    UiKit.dp(this@PlayerActivity, 11)
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = UiKit.dp(this@PlayerActivity, 6) }
+                setOnClickListener {
+                    drawerSelectedIndex = idx
+                    updateDrawerHighlight()
+                    if (idx == 0) showSubtitleTrackDialog() else adjustDrawerRow(idx, +1)
+                }
+            }
+
+            row.addView(TextView(this).apply {
+                text = label
+                textSize = 14f
+                setTextColor(UiKit.TEXT_PRIMARY)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+
+            val valTv = TextView(this).apply {
+                textSize = 14f
+                setTextColor(UiKit.ACCENT_BLUE)
+                gravity = Gravity.END
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                maxWidth = drawerWidth / 2
+            }
+            row.addView(valTv)
+
+            drawerRows.add(row)
+            drawerValueViews.add(valTv)
+            listBox.addView(row)
+        }
+
+        drawerScroll.addView(listBox)
+        subtitleDrawer.addView(drawerScroll)
+
+        subtitleDrawer.addView(TextView(this).apply {
+            text = "上下选项目 · 左右实时调节 · 确定选轨/归零 · 返回关闭"
+            textSize = 11f
+            setTextColor(UiKit.TEXT_SECONDARY)
+            setPadding(0, UiKit.dp(this@PlayerActivity, 8), 0, 0)
+        })
+    }
+
+    private fun openSubtitleDrawer() {
+        subtitleDrawerOpen = true
+        hudLayout.visibility = View.GONE
+        subtitleDrawer.visibility = View.VISIBLE
+        drawerSelectedIndex = drawerSelectedIndex.coerceIn(0, drawerRows.lastIndex)
+        refreshDrawerValues()
+        updateDrawerHighlight()
+        renderSubtitlesNow()
+    }
+
+    private fun closeSubtitleDrawer() {
+        subtitleDrawerOpen = false
+        subtitleDrawer.visibility = View.GONE
+        renderSubtitlesNow()
+    }
+
+    private fun updateDrawerHighlight() {
+        drawerRows.forEachIndexed { idx, row ->
+            val selected = idx == drawerSelectedIndex
+            row.background = if (selected) {
+                UiKit.roundedBg(this, Color.parseColor("#26354D"), 6, UiKit.ACCENT_BLUE, 2)
+            } else {
+                UiKit.roundedBg(this, UiKit.BG_CARD, 6, UiKit.BORDER_NORMAL, 1)
+            }
+        }
+        val targetRow = drawerRows.getOrNull(drawerSelectedIndex) ?: return
+        drawerScroll.post {
+            val top = targetRow.top
+            val bottom = targetRow.bottom
+            val scrollY = drawerScroll.scrollY
+            val visH = drawerScroll.height
+            if (top < scrollY) {
+                drawerScroll.smoothScrollTo(0, top)
+            } else if (bottom > scrollY + visH) {
+                drawerScroll.smoothScrollTo(0, bottom - visH)
+            }
+        }
+    }
+
+    private fun refreshDrawerValues() {
+        val syncStr = formatSyncOffset(subtitleSyncOffsetMs)
+        val liveCountHint = when (activeSubtitleOption.kind) {
+            SubtitleSourceKind.EMBEDDED_SMB_LIVE -> {
+                val tn = activeSubtitleOption.embeddedTrack?.trackNumber ?: -1
+                val cnt = liveSniffer?.cueCount(tn) ?: 0
+                "（已窃听 ${cnt} 条）"
+            }
+            SubtitleSourceKind.EXTERNAL, SubtitleSourceKind.EMBEDDED_LOCAL -> {
+                if (subtitleLoadingNote.isNotBlank()) "（$subtitleLoadingNote）"
+                else "（共 ${staticSubtitleCues.size} 条）"
+            }
+            else -> ""
+        }
+
+        drawerSubtitleStatus.text = "当前：${activeSubtitleOption.label} $liveCountHint"
+
+        val values = listOf(
+            "< ${activeSubtitleOption.label} >",
+            "< $syncStr >",
+            "< $syncStr >",
+            "< ${subtitleSettings.scalePercent}% >",
+            "< 距底 ${subtitleSettings.bottomMarginPercent}% >",
+            "< ${subtitleSettings.colorLabel()} >",
+            "< ${subtitleSettings.strokeLabel()} >",
+            "< ${subtitleSettings.bgLabel()} >",
+            if (subtitleSettings.preserveAssStyle) "< 保留大小与颜色 >" else "< 统一覆盖 >"
+        )
+        values.forEachIndexed { i, v ->
+            drawerValueViews.getOrNull(i)?.text = v
+        }
+    }
+
+    private fun adjustDrawerRow(rowIdx: Int, delta: Int) {
+        when (rowIdx) {
+            0 -> { // 切换字幕轨
+                if (subtitleOptions.size > 1) {
+                    val curIdx = subtitleOptions.indexOfFirst { it.id == activeSubtitleOption.id }.coerceAtLeast(0)
+                    val nextIdx = (curIdx + delta + subtitleOptions.size) % subtitleOptions.size
+                    selectSubtitleOption(subtitleOptions[nextIdx], manual = true)
+                }
+            }
+            1 -> { // 粗调时间同步 ±0.5s
+                subtitleSyncOffsetMs = (subtitleSyncOffsetMs + delta * 500L).coerceIn(-120_000L, 120_000L)
+            }
+            2 -> { // 精细同步 ±0.1s
+                subtitleSyncOffsetMs = (subtitleSyncOffsetMs + delta * 100L).coerceIn(-120_000L, 120_000L)
+            }
+            3 -> { // 文字大小 60% ~ 200%
+                val next = (subtitleSettings.scalePercent + delta * 10).coerceIn(60, 200)
+                applySubtitleSettings(subtitleSettings.copy(scalePercent = next))
+            }
+            4 -> { // 垂直位置（距底部百分比，按右键上移、左键下移）
+                val next = (subtitleSettings.bottomMarginPercent + delta * 2).coerceIn(2, 45)
+                applySubtitleSettings(subtitleSettings.copy(bottomMarginPercent = next))
+            }
+            5 -> { // 颜色
+                val len = SubtitleSettings.COLOR_VALUES.size
+                val next = (subtitleSettings.colorIndex + delta + len) % len
+                applySubtitleSettings(subtitleSettings.copy(colorIndex = next))
+            }
+            6 -> { // 描边
+                val len = SubtitleSettings.STROKE_LABELS.size
+                val next = (subtitleSettings.strokeMode + delta + len) % len
+                applySubtitleSettings(subtitleSettings.copy(strokeMode = next))
+            }
+            7 -> { // 背景底框
+                val len = SubtitleSettings.BG_LABELS.size
+                val next = (subtitleSettings.bgMode + delta + len) % len
+                applySubtitleSettings(subtitleSettings.copy(bgMode = next))
+            }
+            8 -> { // ASS 样式开关
+                applySubtitleSettings(subtitleSettings.copy(preserveAssStyle = !subtitleSettings.preserveAssStyle))
+            }
+        }
+        refreshDrawerValues()
+        renderSubtitlesNow()
+    }
+
+    private fun handleDrawerCenterKey() {
+        when (drawerSelectedIndex) {
+            0 -> showSubtitleTrackDialog()
+            1, 2 -> {
+                subtitleSyncOffsetMs = 0L
+                showAlertBanner("字幕时间同步已归零 (0.0s)")
+                refreshDrawerValues()
+                renderSubtitlesNow()
+            }
+            8 -> adjustDrawerRow(8, +1)
+            else -> adjustDrawerRow(drawerSelectedIndex, +1)
+        }
+    }
+
+    private fun applySubtitleSettings(updated: SubtitleSettings) {
+        subtitleSettings = updated
+        subtitleOverlay.updateSettings(updated)
+        AppStore.saveSubtitleSettings(this, updated)
+    }
+
+    private fun formatSyncOffset(ms: Long): String {
+        val sec = ms / 1000.0
+        return when {
+            ms > 0 -> String.format(Locale.US, "+%.1fs", sec)
+            ms < 0 -> String.format(Locale.US, "%.1fs", sec)
+            else -> "0.0s"
+        }
     }
 
     private fun createCapsuleButton(label: String, onClick: () -> Unit): Button {
@@ -412,7 +750,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun setCapsulesFocusable(enabled: Boolean) {
-        val all = listOf(audioBtn, ratioBtn, episodeBtn, restartBtn)
+        val all = listOf(subtitleBtn, audioBtn, ratioBtn, episodeBtn, restartBtn)
         all.forEach { btn ->
             btn.isFocusable = enabled
             btn.isFocusableInTouchMode = false
@@ -424,14 +762,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         hudLayout.visibility = View.VISIBLE
         handler.removeCallbacks(hideHudRunnable)
         setCapsulesFocusable(true)
-        hintText.text = "当前为菜单操作：左右选择按钮，确定执行，上键或返回键退出菜单"
-        audioBtn.requestFocus()
+        hintText.text = "菜单模式：左右选择功能，确定执行，上键或返回键退出"
+        subtitleBtn.requestFocus()
     }
 
     private fun exitCapsuleMode() {
         capsuleMode = false
         setCapsulesFocusable(false)
-        hintText.text = "确定:暂停  左右短/长按:加速快进退  上键:状态条  下/菜单键:音轨与设置  返回:退出"
+        hintText.text = "确定:暂停  左右短/长按:加速快进退  上键:状态条  下键:菜单  菜单键:字幕调节  返回:退出"
         showHudTemporarily()
     }
 
@@ -454,22 +792,62 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         audioTracks.clear()
         selectedAudioMpIndex = -1
         rawTrackSummary = ""
+
+        // 重置字幕状态
+        subtitleLoadGen.incrementAndGet()
+        externalSubEntries = emptyList()
+        subtitleOptions.clear()
+        subtitleOptions.add(SubtitleTrackOption("off", "关闭字幕", SubtitleSourceKind.OFF))
+        activeSubtitleOption = subtitleOptions.first()
+        userManuallyPickedSubtitle = false
+        staticSubtitleCues = emptyList()
+        liveSniffer = null
+        subtitleSyncOffsetMs = 0L
+        subtitleLoadingNote = ""
+        subtitleOverlay.updateCues(emptyList())
+
         titleText.text = fileName
+        subtitleBtn.text = "字幕：探测中"
         audioBtn.text = "音轨：探测中"
         episodeBtn.text = "选集 (${playlistIndex + 1}/${playlist.size})"
 
-        val parsePath = filePath
-        val parseName = fileName
+        val curPath = filePath
+        val curName = fileName
+
+        // 1. 后台扫描同目录外挂字幕
         Thread {
             val src: MediaSource = when (shortcut.type) {
                 SourceType.LOCAL -> LocalMediaSource()
                 SourceType.SMB -> SmbMediaSource(shortcut)
             }
-            val parsed = MediaHeaderParser.parse(src, parsePath, parseName)
-            if (parsePath == filePath) {
+            val parent = MediaPathHelper.parentDir(shortcut.type, curPath)
+            val subs = src.listSubtitles(parent)
+            if (curPath == filePath) {
+                runOnUiThread {
+                    externalSubEntries = subs
+                    rebuildSubtitleOptionsAndAutoSelect()
+                }
+            }
+        }.start()
+
+        // 2. 后台解析 MKV/MP4 文件头（音轨 + 内嵌字幕轨 + MKV 旁路窃听器挂载）
+        Thread {
+            val src: MediaSource = when (shortcut.type) {
+                SourceType.LOCAL -> LocalMediaSource()
+                SourceType.SMB -> SmbMediaSource(shortcut)
+            }
+            val parsed = MediaHeaderParser.parse(src, curPath, curName)
+            if (curPath == filePath) {
                 headerInfo = parsed
+                val isMkv = MediaFormats.extOf(curName) in setOf("mkv", "webm")
+                if (shortcut.type == SourceType.SMB && isMkv && parsed.subtitleTracks.any { !it.isGraphic }) {
+                    val sniffer = MkvLiveSubtitleSniffer(parsed.timecodeScale, parsed.subtitleTracks)
+                    liveSniffer = sniffer
+                    AdaptiveCacheProxy.setLiveSubtitleSniffer(sniffer, replayCached = true)
+                }
                 runOnUiThread {
                     if (isPrepared) refreshAudioTracks()
+                    rebuildSubtitleOptionsAndAutoSelect()
                     updateTelemetryText()
                 }
             }
@@ -491,7 +869,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     source = smbSource,
                     filePath = filePath,
                     fileName = fileName,
-                    fileLength = exactLen
+                    fileLength = exactLen,
+                    sniffer = liveSniffer
                 ) { alertMsg ->
                     runOnUiThread { showAlertBanner(alertMsg) }
                 }
@@ -508,6 +887,292 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }.start()
     }
+
+    // ==================== 字幕轨发现、加载与实时渲染 ====================
+
+    private fun rebuildSubtitleOptionsAndAutoSelect() {
+        val list = mutableListOf<SubtitleTrackOption>()
+        list.add(SubtitleTrackOption("off", "关闭字幕", SubtitleSourceKind.OFF))
+
+        val videoBase = MediaFormats.baseNameOf(fileName).lowercase(Locale.ROOT)
+        val matchedExternals = externalSubEntries.filter {
+            val sb = MediaFormats.baseNameOf(it.name).lowercase(Locale.ROOT)
+            sb == videoBase || sb.startsWith("$videoBase.")
+        }
+        val otherExternals = externalSubEntries.filterNot { it in matchedExternals }
+
+        matchedExternals.forEach { e ->
+            list.add(
+                SubtitleTrackOption(
+                    id = "ext:${e.path}",
+                    label = "外挂 · ${e.name}",
+                    kind = SubtitleSourceKind.EXTERNAL,
+                    externalPath = e.path,
+                    externalName = e.name
+                )
+            )
+        }
+
+        val isMp4 = MediaFormats.extOf(fileName) in setOf("mp4", "m4v", "mov")
+        headerInfo.subtitleTracks.forEachIndexed { idx, t ->
+            val kind = when {
+                t.isGraphic -> SubtitleSourceKind.EMBEDDED_GRAPHIC_UNSUPPORTED
+                isMp4 || shortcut.type == SourceType.LOCAL -> SubtitleSourceKind.EMBEDDED_LOCAL
+                else -> SubtitleSourceKind.EMBEDDED_SMB_LIVE
+            }
+            val prefix = when (kind) {
+                SubtitleSourceKind.EMBEDDED_SMB_LIVE -> "内嵌(流式) · "
+                SubtitleSourceKind.EMBEDDED_GRAPHIC_UNSUPPORTED -> "内嵌(图形暂不支持) · "
+                else -> "内嵌 · "
+            }
+            list.add(
+                SubtitleTrackOption(
+                    id = "emb:${t.trackNumber}:${t.index}",
+                    label = prefix + t.displayLabel(idx + 1),
+                    kind = kind,
+                    embeddedTrack = t
+                )
+            )
+        }
+
+        otherExternals.forEach { e ->
+            list.add(
+                SubtitleTrackOption(
+                    id = "ext:${e.path}",
+                    label = "同目录 · ${e.name}",
+                    kind = SubtitleSourceKind.EXTERNAL,
+                    externalPath = e.path,
+                    externalName = e.name
+                )
+            )
+        }
+
+        subtitleOptions.clear()
+        subtitleOptions.addAll(list)
+
+        // 自动选中优先级：同名外挂字幕 > 内嵌中文字幕 > 第一条内嵌文本字幕
+        if (!userManuallyPickedSubtitle) {
+            val bestExt = list.firstOrNull { it.kind == SubtitleSourceKind.EXTERNAL && it.label.startsWith("外挂 ·") }
+            val bestEmb = pickPreferredEmbedded(list)
+            val candidate = bestExt ?: bestEmb
+            if (candidate != null && candidate.id != activeSubtitleOption.id) {
+                // 如果之前已选了同名外挂，不再被后到达的内嵌字幕覆盖
+                val alreadyHasMatchedExt = activeSubtitleOption.kind == SubtitleSourceKind.EXTERNAL &&
+                    activeSubtitleOption.label.startsWith("外挂 ·")
+                if (!alreadyHasMatchedExt) {
+                    selectSubtitleOption(candidate, manual = false)
+                    return
+                }
+            }
+        }
+        updateSubtitleButtonLabel()
+        if (subtitleDrawerOpen) refreshDrawerValues()
+    }
+
+    private fun pickPreferredEmbedded(list: List<SubtitleTrackOption>): SubtitleTrackOption? {
+        val textEmbedded = list.filter {
+            it.kind == SubtitleSourceKind.EMBEDDED_LOCAL || it.kind == SubtitleSourceKind.EMBEDDED_SMB_LIVE
+        }
+        if (textEmbedded.isEmpty()) return null
+        val chinese = textEmbedded.firstOrNull { opt ->
+            val t = opt.embeddedTrack ?: return@firstOrNull false
+            val hay = "${t.language} ${t.name}".lowercase(Locale.ROOT)
+            hay.contains("chi") || hay.contains("zho") || hay.contains("zh") ||
+                hay.contains("chs") || hay.contains("cht") || hay.contains("中") || hay.contains("简") || hay.contains("繁")
+        }
+        return chinese ?: textEmbedded.first()
+    }
+
+    private fun selectSubtitleOption(option: SubtitleTrackOption, manual: Boolean) {
+        if (manual) userManuallyPickedSubtitle = true
+        if (option.kind == SubtitleSourceKind.EMBEDDED_GRAPHIC_UNSUPPORTED) {
+            Toast.makeText(this, "该轨道为 PGS/VobSub 图形字幕，暂不支持文字自绘，请改选文本字幕或外挂字幕。", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        activeSubtitleOption = option
+        subtitleLoadingNote = ""
+        val gen = subtitleLoadGen.incrementAndGet()
+        updateSubtitleButtonLabel()
+
+        when (option.kind) {
+            SubtitleSourceKind.OFF -> {
+                staticSubtitleCues = emptyList()
+                subtitleOverlay.updateCues(emptyList())
+            }
+            SubtitleSourceKind.EXTERNAL -> {
+                staticSubtitleCues = emptyList()
+                subtitleLoadingNote = "加载外挂字幕..."
+                val path = option.externalPath
+                val name = option.externalName
+                Thread {
+                    try {
+                        val src: MediaSource = when (shortcut.type) {
+                            SourceType.LOCAL -> LocalMediaSource()
+                            SourceType.SMB -> SmbMediaSource(shortcut)
+                        }
+                        val bytes = src.readSmallFile(path)
+                        val text = SmartCharsetDecoder.decode(bytes)
+                        val ext = MediaFormats.extOf(name)
+                        val cues = if (ext == "ass" || ext == "ssa") {
+                            AssParser.parseFullFile(text)
+                        } else {
+                            SrtParser.parse(text)
+                        }
+                        if (subtitleLoadGen.get() == gen) {
+                            staticSubtitleCues = cues
+                            runOnUiThread {
+                                subtitleLoadingNote = ""
+                                updateSubtitleButtonLabel()
+                                if (manual) showAlertBanner("已加载外挂字幕（${cues.size} 条）")
+                                if (subtitleDrawerOpen) refreshDrawerValues()
+                                renderSubtitlesNow()
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (subtitleLoadGen.get() == gen) {
+                            runOnUiThread {
+                                subtitleLoadingNote = "加载失败"
+                                Toast.makeText(this, "读取外挂字幕失败：${e.message}", Toast.LENGTH_LONG).show()
+                                if (subtitleDrawerOpen) refreshDrawerValues()
+                            }
+                        }
+                    }
+                }.start()
+            }
+            SubtitleSourceKind.EMBEDDED_LOCAL -> {
+                val track = option.embeddedTrack ?: return
+                staticSubtitleCues = emptyList()
+                subtitleLoadingNote = "正在高速提取内嵌字幕..."
+                val curPath = filePath
+                val curName = fileName
+                val curHeader = headerInfo
+                Thread {
+                    val isMp4 = MediaFormats.extOf(curName) in setOf("mp4", "m4v", "mov")
+                    val cues = if (isMp4) {
+                        val src: MediaSource = when (shortcut.type) {
+                            SourceType.LOCAL -> LocalMediaSource()
+                            SourceType.SMB -> SmbMediaSource(shortcut)
+                        }
+                        LocalSubtitleExtractor.extractMp4Track(src, curPath, track.trackNumber)
+                    } else {
+                        LocalSubtitleExtractor.extractLocalMkvTrack(
+                            context = applicationContext,
+                            filePath = curPath,
+                            headerInfo = curHeader,
+                            targetTrack = track,
+                            isCancelled = { subtitleLoadGen.get() != gen || isFinishing }
+                        )
+                    }
+                    if (subtitleLoadGen.get() == gen) {
+                        staticSubtitleCues = cues
+                        runOnUiThread {
+                            subtitleLoadingNote = ""
+                            updateSubtitleButtonLabel()
+                            if (cues.isNotEmpty()) {
+                                showAlertBanner("内嵌字幕提取完成（${cues.size} 条），支持任意时间同步")
+                            } else {
+                                showAlertBanner("未提取到文本字幕内容")
+                            }
+                            if (subtitleDrawerOpen) refreshDrawerValues()
+                            renderSubtitlesNow()
+                        }
+                    }
+                }.start()
+            }
+            SubtitleSourceKind.EMBEDDED_SMB_LIVE -> {
+                staticSubtitleCues = emptyList()
+                if (manual) {
+                    showAlertBanner("已切换流式内嵌字幕（随网络缓冲实时提取）")
+                }
+                renderSubtitlesNow()
+            }
+            SubtitleSourceKind.EMBEDDED_GRAPHIC_UNSUPPORTED -> Unit
+        }
+        if (subtitleDrawerOpen) refreshDrawerValues()
+    }
+
+    private fun showSubtitleTrackDialog() {
+        val labels = subtitleOptions.map { opt ->
+            val mark = if (opt.id == activeSubtitleOption.id) "✓ " else "   "
+            mark + opt.label
+        }.toTypedArray()
+
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("选择字幕轨（支持实时同步与样式调节）")
+            .setItems(labels) { _, which ->
+                val chosen = subtitleOptions.getOrNull(which) ?: return@setItems
+                selectSubtitleOption(chosen, manual = true)
+            }
+            .show()
+    }
+
+    private fun updateSubtitleButtonLabel() {
+        val availCount = subtitleOptions.count {
+            it.kind != SubtitleSourceKind.OFF && it.kind != SubtitleSourceKind.EMBEDDED_GRAPHIC_UNSUPPORTED
+        }
+        subtitleBtn.text = when {
+            activeSubtitleOption.kind == SubtitleSourceKind.OFF ->
+                if (availCount > 0) "字幕 (关/共$availCount)" else "字幕：无"
+            subtitleLoadingNote.isNotBlank() -> "字幕：提取中"
+            else -> "字幕 ($availCount)：开"
+        }
+    }
+
+    private fun renderSubtitlesNow() {
+        if (activeSubtitleOption.kind == SubtitleSourceKind.OFF) {
+            // 抽屉打开时也显示样板，方便预先调节字号、位置和颜色
+            subtitleOverlay.updateCues(if (subtitleDrawerOpen) previewCues else emptyList())
+            return
+        }
+
+        val mp = mediaPlayer
+        val posMs = if (isPrepared && mp != null) {
+            try { mp.currentPosition.toLong() } catch (_: Exception) { 0L }
+        } else 0L
+        val queryMs = posMs + subtitleSyncOffsetMs
+
+        val active: List<SubtitleCue> = when (activeSubtitleOption.kind) {
+            SubtitleSourceKind.EXTERNAL, SubtitleSourceKind.EMBEDDED_LOCAL -> {
+                queryStaticCues(staticSubtitleCues, queryMs)
+            }
+            SubtitleSourceKind.EMBEDDED_SMB_LIVE -> {
+                val tn = activeSubtitleOption.embeddedTrack?.trackNumber ?: -1
+                if (tn > 0) liveSniffer?.queryActiveCues(tn, queryMs).orEmpty() else emptyList()
+            }
+            else -> emptyList()
+        }
+
+        if (active.isEmpty() && subtitleDrawerOpen) {
+            subtitleOverlay.updateCues(previewCues)
+        } else {
+            subtitleOverlay.updateCues(active)
+        }
+    }
+
+    private fun queryStaticCues(cues: List<SubtitleCue>, timeMs: Long): List<SubtitleCue> {
+        if (cues.isEmpty()) return emptyList()
+        // 二分查找定位首个 startMs > timeMs 的位置，向前回扫最多 30 秒窗口（兼顾重叠双语/注释字幕）
+        var lo = 0
+        var hi = cues.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (cues[mid].startMs <= timeMs) lo = mid + 1 else hi = mid
+        }
+        val result = mutableListOf<SubtitleCue>()
+        var i = lo - 1
+        while (i >= 0) {
+            val c = cues[i]
+            if (timeMs - c.startMs > 30_000L && c.endMs < timeMs) break
+            if (timeMs in c.startMs..c.endMs) {
+                result.add(c)
+            }
+            i--
+        }
+        return if (result.size <= 1) result else result.reversed()
+    }
+
+    // ==================== 播放内核初始化 ====================
 
     private fun prepareMediaPlayer(holder: SurfaceHolder, localFile: File?, httpUrl: String?) {
         val mp = MediaPlayer()
@@ -551,11 +1216,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 videoWidth = player.videoWidth
                 videoHeight = player.videoHeight
                 applyAspectRatio()
+                disableSystemSubtitles(player)
 
                 val dur = player.duration.coerceAtLeast(0)
                 seekBar.max = dur
                 totalTimeText.text = MediaFormats.formatDuration(dur.toLong())
-                hintText.text = "确定:暂停  左右短/长按:加速快进退  上键:状态条  下/菜单键:音轨与设置  返回:退出"
+                hintText.text = "确定:暂停  左右短/长按:加速快进退  上键:状态条  下键:菜单  菜单键:字幕调节  返回:退出"
 
                 refreshAudioTracks()
                 player.start()
@@ -568,6 +1234,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
                 lastProgressSaveMs = System.currentTimeMillis()
                 handler.post(tickRunnable)
+                handler.post(subtitleTickRunnable)
                 showHudTemporarily()
             }
 
@@ -598,29 +1265,37 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    // ==================== 音轨识别（含 UNKNOWN 兜底与内核诊断） ====================
+    /**
+     * 防止部分电视 ROM 自动渲染系统自带字幕与自绘层重叠
+     */
+    private fun disableSystemSubtitles(player: MediaPlayer) {
+        try {
+            val subIdx = player.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE)
+            if (subIdx >= 0) player.deselectTrack(subIdx)
+        } catch (_: Exception) {
+        }
+        try {
+            val txtIdx = player.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT)
+            if (txtIdx >= 0) player.deselectTrack(txtIdx)
+        } catch (_: Exception) {
+        }
+    }
+
+    // ==================== 音轨识别与切换（含 UNKNOWN 兜底） ====================
 
     private fun refreshAudioTracks() {
         val mp = mediaPlayer ?: return
         audioTracks.clear()
-        val tracks = try {
-            mp.trackInfo
-        } catch (_: Exception) {
-            emptyArray()
-        }
+        val tracks = try { mp.trackInfo } catch (_: Exception) { emptyArray() }
 
         val parsedAudios = headerInfo.audioTracks
-        val audioMpCandidates = mutableListOf<Pair<Int, Boolean>>() // (mpIndex, isUnknownFallback)
+        val audioMpCandidates = mutableListOf<Pair<Int, Boolean>>()
         val unknownCandidates = mutableListOf<Int>()
         val diagParts = mutableListOf<String>()
 
         for (i in tracks.indices) {
             val t = tracks[i]
-            val mime = try {
-                t.format?.getString(MediaFormat.KEY_MIME) ?: ""
-            } catch (_: Exception) {
-                ""
-            }
+            val mime = try { t.format?.getString(MediaFormat.KEY_MIME) ?: "" } catch (_: Exception) { "" }
             val typeTag = when (t.trackType) {
                 MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_VIDEO -> "VID"
                 MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO -> "AUD"
@@ -643,22 +1318,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }
 
-        // 若文件头解析出的音轨数多于标准 AUDIO 轨，把内核标为 UNKNOWN 的音轨也捞回来尝试切换
         if (parsedAudios.size > audioMpCandidates.size && unknownCandidates.isNotEmpty()) {
             val need = parsedAudios.size - audioMpCandidates.size
-            unknownCandidates.take(need).forEach { idx ->
-                audioMpCandidates.add(idx to true)
-            }
+            unknownCandidates.take(need).forEach { idx -> audioMpCandidates.add(idx to true) }
         }
 
         rawTrackSummary = "内核上报(${tracks.size}): ${diagParts.joinToString(" ")} | 文件头音轨: ${parsedAudios.size}条"
 
         val validIndices = audioMpCandidates.map { it.first }
-        val sysSelected = try {
-            mp.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO)
-        } catch (_: Exception) {
-            -1
-        }
+        val sysSelected = try { mp.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) } catch (_: Exception) { -1 }
         if (sysSelected >= 0 && sysSelected in validIndices) {
             selectedAudioMpIndex = sysSelected
         } else if (selectedAudioMpIndex !in validIndices) {
@@ -705,22 +1373,18 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         val badge = when {
             totalCount == 0 -> ""
-            selectableCount == totalCount -> "(${(curOrder.coerceAtLeast(0)) + 1}/$totalCount)"
+            selectableCount == totalCount -> "(${curOrder.coerceAtLeast(0) + 1}/$totalCount)"
             else -> "(可选$selectableCount/共$totalCount)"
         }
 
-        audioBtn.text = if (currentOpt != null) {
-            "音轨 $badge：${currentOpt.shortFormat}"
-        } else {
-            "音轨：默认"
-        }
+        audioBtn.text = if (currentOpt != null) "音轨 $badge：${currentOpt.shortFormat}" else "音轨：默认"
         updateTelemetryText()
     }
 
     private fun showAudioTrackDialog() {
         refreshAudioTracks()
         if (audioTracks.isEmpty()) {
-            Toast.makeText(this, "当前视频仅检测到默认音轨 ($rawTrackSummary)", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "当前视频仅检测到默认音轨", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -733,7 +1397,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
             items.add(mark + opt.label)
         }
-        // 底部附带内核原始轨道诊断行，便于区分模拟器限制与真机表现
         items.add("ℹ $rawTrackSummary")
 
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
@@ -745,11 +1408,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 }
                 val chosen = audioTracks[which]
                 if (chosen.mediaPlayerIndex < 0) {
-                    Toast.makeText(
-                        this,
-                        "文件包含此音轨，但当前设备/模拟器的系统 MediaPlayer 未暴露它，请在小米电视真机上实测。",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    Toast.makeText(this, "当前设备内核未暴露该音轨", Toast.LENGTH_LONG).show()
                     return@setItems
                 }
                 try {
@@ -758,7 +1417,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     refreshAudioTracks()
                     showAlertBanner("已切换音轨：${chosen.label}")
                 } catch (e: Exception) {
-                    Toast.makeText(this, "系统内核拒绝切换该音轨：${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "切换音轨失败：${e.message}", Toast.LENGTH_LONG).show()
                 }
                 exitCapsuleMode()
             }
@@ -785,8 +1444,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         when (aspectMode) {
             AspectMode.FILL -> {
-                targetW = screenW
-                targetH = screenH
+                targetW = screenW; targetH = screenH
             }
             AspectMode.RATIO_16_9 -> {
                 val r = 16f / 9f
@@ -827,9 +1485,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             .setTitle("选集（共 ${playlist.size} 集）")
             .setItems(labels) { _, which ->
                 exitCapsuleMode()
-                if (which != playlistIndex) {
-                    switchToEpisode(which)
-                }
+                if (which != playlistIndex) switchToEpisode(which)
             }
             .show()
     }
@@ -856,14 +1512,46 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         filePath = next.path
         fileName = next.name
         fileSize = next.size
-        if (surfaceReady) {
-            startPlayback(surfaceView.holder)
-        }
+        if (surfaceReady) startPlayback(surfaceView.holder)
     }
 
-    // ==================== 遥控器按键 + 长按加速预览快进/快退 ====================
+    // ==================== 遥控器按键分发 ====================
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        // 1. 右侧字幕调节抽屉优先接管按键（防焦点跑飞）
+        if (subtitleDrawerOpen) {
+            return when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    drawerSelectedIndex = (drawerSelectedIndex - 1 + drawerRows.size) % drawerRows.size
+                    updateDrawerHighlight()
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    drawerSelectedIndex = (drawerSelectedIndex + 1) % drawerRows.size
+                    updateDrawerHighlight()
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    adjustDrawerRow(drawerSelectedIndex, -1)
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    adjustDrawerRow(drawerSelectedIndex, +1)
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    handleDrawerCenterKey()
+                    true
+                }
+                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU -> {
+                    closeSubtitleDrawer()
+                    true
+                }
+                else -> true
+            }
+        }
+
+        // 2. 自动连播倒计时期间拦截确定/返回
         if (autoNextActive) {
             if (keyCode == KeyEvent.KEYCODE_BACK) {
                 cancelAutoNext()
@@ -876,14 +1564,21 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }
 
+        // 3. 底部胶囊菜单模式
         if (capsuleMode) {
-            if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_MENU) {
+            if (keyCode == KeyEvent.KEYCODE_MENU) {
+                exitCapsuleMode()
+                openSubtitleDrawer()
+                return true
+            }
+            if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_UP) {
                 exitCapsuleMode()
                 return true
             }
             return super.onKeyDown(keyCode, event)
         }
 
+        // 4. 正常观影按键
         return when (keyCode) {
             KeyEvent.KEYCODE_DPAD_CENTER,
             KeyEvent.KEYCODE_ENTER,
@@ -908,17 +1603,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 updateTelemetryText()
                 true
             }
-            KeyEvent.KEYCODE_DPAD_DOWN,
-            KeyEvent.KEYCODE_MENU -> {
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
                 enterCapsuleMode()
                 true
             }
+            KeyEvent.KEYCODE_MENU -> {
+                openSubtitleDrawer()
+                true
+            }
             KeyEvent.KEYCODE_BACK -> {
-                if (isSeekPreviewing) {
-                    cancelSeekPreview()
-                } else {
-                    finish()
-                }
+                if (isSeekPreviewing) cancelSeekPreview() else finish()
                 true
             }
             else -> super.onKeyDown(keyCode, event)
@@ -926,214 +1620,5 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (!capsuleMode && isSeekPreviewing && (
-                keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
-                keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
-                keyCode == KeyEvent.KEYCODE_MEDIA_REWIND ||
-                keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
-            )
-        ) {
-            commitSeekPreview()
-            return true
-        }
-        return super.onKeyUp(keyCode, event)
-    }
-
-    private fun handleSeekKeyStep(direction: Int, repeatCount: Int) {
-        val mp = mediaPlayer ?: return
-        if (!isPrepared) return
-        val dur = mp.duration.coerceAtLeast(0)
-        if (dur <= 0) return
-
-        val now = System.currentTimeMillis()
-        if (!isSeekPreviewing) {
-            isSeekPreviewing = true
-            seekBasePosMs = mp.currentPosition
-            seekAccumDeltaMs = 0
-            seekHoldStartMs = now
-            seekLastStepTickMs = 0L
-        }
-
-        if (repeatCount > 0 && now - seekLastStepTickMs < 150) {
-            return
-        }
-        seekLastStepTickMs = now
-
-        val heldMs = now - seekHoldStartMs
-        val stepMs = when {
-            heldMs >= 3000L -> 60_000
-            heldMs >= 1200L -> 30_000
-            else -> 10_000
-        }
-
-        val proposedTarget = (seekBasePosMs + seekAccumDeltaMs + direction * stepMs).coerceIn(0, dur)
-        seekAccumDeltaMs = proposedTarget - seekBasePosMs
-
-        val absDelta = kotlin.math.abs(seekAccumDeltaMs)
-        val signLabel = if (seekAccumDeltaMs >= 0) "快进 +" else "快退 -"
-        seekPreviewDelta.text = "$signLabel${MediaFormats.formatDuration(absDelta.toLong())}"
-        seekPreviewTarget.text = "${MediaFormats.formatDuration(proposedTarget.toLong())} / ${MediaFormats.formatDuration(dur.toLong())}"
-        seekPreviewHint.text = "松手立即跳转 · 当前步进 ${stepMs / 1000}秒（按返回取消）"
-        seekPreviewBox.visibility = View.VISIBLE
-
-        hudLayout.visibility = View.VISIBLE
-        handler.removeCallbacks(hideHudRunnable)
-        seekBar.progress = proposedTarget
-        currentTimeText.text = MediaFormats.formatDuration(proposedTarget.toLong())
-
-        handler.removeCallbacks(commitSeekFallbackRunnable)
-        handler.postDelayed(commitSeekFallbackRunnable, 1500)
-    }
-
-    private fun commitSeekPreview() {
-        handler.removeCallbacks(commitSeekFallbackRunnable)
-        val mp = mediaPlayer
-        val dur = mp?.duration?.coerceAtLeast(0) ?: 0
-        val target = (seekBasePosMs + seekAccumDeltaMs).coerceIn(0, dur)
-        isSeekPreviewing = false
-        seekPreviewBox.visibility = View.GONE
-        if (isPrepared && mp != null) {
-            seekToPos(target)
-        }
-        showHudTemporarily()
-    }
-
-    private fun cancelSeekPreview() {
-        handler.removeCallbacks(commitSeekFallbackRunnable)
-        isSeekPreviewing = false
-        seekPreviewBox.visibility = View.GONE
-        showHudTemporarily()
-    }
-
-    private fun togglePlayPause() {
-        val mp = mediaPlayer ?: return
-        if (!isPrepared) return
-        if (mp.isPlaying) {
-            mp.pause()
-            saveCurrentProgressIfPrepared()
-            handler.removeCallbacks(hideHudRunnable)
-            hudLayout.visibility = View.VISIBLE
-            showAlertBanner("已暂停")
-        } else {
-            mp.start()
-            showHudTemporarily()
-        }
-    }
-
-    private fun seekToPos(targetMs: Int) {
-        val mp = mediaPlayer ?: return
-        if (!isPrepared) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            mp.seekTo(targetMs.toLong(), MediaPlayer.SEEK_CLOSEST_SYNC)
-        } else {
-            mp.seekTo(targetMs)
-        }
-        seekBar.progress = targetMs
-        currentTimeText.text = MediaFormats.formatDuration(targetMs.toLong())
-    }
-
-    private fun updateTelemetryText() {
-        if (topTelemetryBar.visibility != View.VISIBLE) return
-        val w = if (videoWidth > 0) videoWidth else headerInfo.width
-        val h = if (videoHeight > 0) videoHeight else headerInfo.height
-        val resPart = if (w > 0 && h > 0) "${w}×${h}" else "探测中"
-        val vCodec = headerInfo.videoCodec.ifBlank { "硬解" }
-
-        val audioLabel = audioTracks.firstOrNull { it.mediaPlayerIndex == selectedAudioMpIndex && it.mediaPlayerIndex >= 0 }?.label
-            ?: audioTracks.firstOrNull()?.label
-            ?: "系统直通"
-
-        if (shortcut.type == SourceType.LOCAL) {
-            topTelemetryBar.text = "本地直读 | $vCodec $resPart | 音轨: $audioLabel"
-            return
-        }
-
-        val stats = AdaptiveCacheProxy.currentStats()
-        if (stats == null) {
-            topTelemetryBar.text = "SMB 代理连接中... | $vCodec $resPart | 音轨: $audioLabel"
-        } else {
-            val bufMb = stats.bufferedBytes / (1024.0 * 1024.0)
-            val maxMb = stats.maxBytes / (1024.0 * 1024.0)
-            val speedStr = MediaFormats.formatSpeed(stats.speedBytesPerSec)
-            topTelemetryBar.text = String.format(
-                Locale.US,
-                "%s %s | 音轨: %s | 网速: %s | 缓存: %.1f/%.0fMB (%s)",
-                vCodec, resPart, audioLabel, speedStr, bufMb, maxMb, stats.tierLabel
-            )
-        }
-    }
-
-    private fun saveCurrentProgressIfPrepared() {
-        val mp = mediaPlayer ?: return
-        if (!isPrepared) return
-        try {
-            val pos = mp.currentPosition.toLong()
-            val dur = mp.duration.coerceAtLeast(0).toLong()
-            if (dur > 0L) {
-                val savePos = if (pos >= dur - 10_000L) 0L else pos
-                saveCurrentProgress(savePos, dur)
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun saveCurrentProgress(positionMs: Long, durationMs: Long) {
-        if (durationMs <= 0L) return
-        AppStore.saveProgress(
-            this,
-            PlaybackRecord(
-                videoKey = AppStore.videoKeyOf(shortcut, filePath),
-                fileName = fileName,
-                filePath = filePath,
-                fileSize = fileSize,
-                positionMs = positionMs,
-                durationMs = durationMs,
-                updatedAt = System.currentTimeMillis(),
-                shortcutJson = shortcut.toJson().toString()
-            )
-        )
-    }
-
-    private fun showAlertBanner(msg: String) {
-        if (autoNextActive) return
-        alertBanner.text = msg
-        alertBanner.visibility = View.VISIBLE
-        handler.removeCallbacks(hideAlertRunnable)
-        handler.postDelayed(hideAlertRunnable, 4500)
-    }
-
-    private fun showHudTemporarily() {
-        hudLayout.visibility = View.VISIBLE
-        handler.removeCallbacks(hideHudRunnable)
-        if (!capsuleMode && !isSeekPreviewing) {
-            handler.postDelayed(hideHudRunnable, 4000)
-        }
-    }
-
-    private fun releaseAll(saveProgress: Boolean) {
-        if (saveProgress) saveCurrentProgressIfPrepared()
-        isPrepared = false
-        isSeekPreviewing = false
-        autoNextActive = false
-        handler.removeCallbacksAndMessages(null)
-        mediaPlayer?.apply {
-            try { stop() } catch (_: Exception) {}
-            release()
-        }
-        mediaPlayer = null
-        AdaptiveCacheProxy.stopCurrentSession()
-    }
-
-    override fun onPause() {
-        super.onPause()
-        saveCurrentProgressIfPrepared()
-        if (isPrepared && mediaPlayer?.isPlaying == true) {
-            mediaPlayer?.pause()
-        }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        releaseAll(saveProgress = true)
-    }
-}
+        if (!subtitleDrawerOpen && !capsuleMode && isSeekPreviewing && (
+                keyCode == Key
