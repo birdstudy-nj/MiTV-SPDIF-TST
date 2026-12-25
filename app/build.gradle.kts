@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val buildNum = (project.findProperty("buildVersionCode") as? String)?.toIntOrNull() ?: 3
+val fixedKeystore = rootProject.file("fixed-debug.keystore")
+
 android {
     namespace = "com.mytv.player"
     compileSdk = 35
@@ -11,8 +14,19 @@ android {
         applicationId = "com.mytv.player"
         minSdk = 21
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.0-V1"
+        versionCode = buildNum
+        versionName = "1.0.$buildNum"
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            if (fixedKeystore.exists()) {
+                storeFile = fixedKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
     }
 
     buildTypes {
