@@ -3,6 +3,7 @@ package com.mytv.player
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.Locale
 import java.util.UUID
 
@@ -34,6 +35,33 @@ enum class AspectMode(val label: String) {
     fun next(): AspectMode {
         val all = values()
         return all[(ordinal + 1) % all.size]
+    }
+}
+
+data class SubtitleSettings(
+    val scalePercent: Int = 100,       // 60 ~ 200
+    val bottomMarginPercent: Int = 8,  // 2 ~ 45
+    val colorIndex: Int = 0,           // 0=白, 1=暖黄, 2=冰青, 3=浅绿, 4=银灰
+    val strokeMode: Int = 1,           // 0=无, 1=细描边, 2=粗描边
+    val bgMode: Int = 1,               // 0=无背景, 1=半透明黑, 2=深黑底框
+    val preserveAssStyle: Boolean = true
+) {
+    fun colorValue(): Int = COLOR_VALUES[colorIndex.coerceIn(0, COLOR_VALUES.lastIndex)]
+    fun colorLabel(): String = COLOR_LABELS[colorIndex.coerceIn(0, COLOR_LABELS.lastIndex)]
+    fun strokeLabel(): String = STROKE_LABELS[strokeMode.coerceIn(0, STROKE_LABELS.lastIndex)]
+    fun bgLabel(): String = BG_LABELS[bgMode.coerceIn(0, BG_LABELS.lastIndex)]
+
+    companion object {
+        val COLOR_VALUES = intArrayOf(
+            0xFFFFFFFF.toInt(),
+            0xFFFFE082.toInt(),
+            0xFF80DEEA.toInt(),
+            0xFFA5D6A7.toInt(),
+            0xFFCFD8DC.toInt()
+        )
+        val COLOR_LABELS = arrayOf("纯白", "暖黄", "冰青", "浅绿", "银灰")
+        val STROKE_LABELS = arrayOf("无描边", "细描边", "粗描边")
+        val BG_LABELS = arrayOf("无背景", "半透明", "深黑框")
     }
 }
 
@@ -185,6 +213,43 @@ data class CacheStats(
     val alertMessage: String = ""
 )
 
+/**
+ * 50MB 硬上限临时缓存管理器（专供提取的字幕缓存与后续缩略图，防止 8GB 老电视爆存储）
+ */
+object TempCacheManager {
+    private const val MAX_BYTES = 50L * 1024 * 1024
+
+    fun cacheDir(context: Context): File {
+        val dir = File(context.cacheDir, "shell_temp")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun fileFor(context: Context, key: String, ext: String): File {
+        val safeHash = key.hashCode().toUInt().toString(16)
+        return File(cacheDir(context), "sub_${safeHash}.$ext")
+    }
+
+    fun touch(file: File) {
+        if (file.exists()) {
+            file.setLastModified(System.currentTimeMillis())
+        }
+    }
+
+    fun enforceLimit(context: Context) {
+        val dir = cacheDir(context)
+        val files = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() } ?: return
+        var total = files.sumOf { it.length() }
+        for (f in files) {
+            if (total <= MAX_BYTES) break
+            val len = f.length()
+            if (f.delete()) {
+                total -= len
+            }
+        }
+    }
+}
+
 object AppStore {
     private const val PREF_NAME = "shell_player_v1"
     private const val KEY_SHORTCUTS = "shortcuts_json"
@@ -192,6 +257,12 @@ object AppStore {
     private const val KEY_USB_CACHE = "usb_cache_path"
     private const val KEY_TMDB_KEY = "tmdb_api_key"
     private const val KEY_TMDB_PROXY = "tmdb_proxy_host"
+    private const val KEY_SUB_SCALE = "sub_scale"
+    private const val KEY_SUB_MARGIN = "sub_margin"
+    private const val KEY_SUB_COLOR = "sub_color"
+    private const val KEY_SUB_STROKE = "sub_stroke"
+    private const val KEY_SUB_BG = "sub_bg"
+    private const val KEY_SUB_ASS = "sub_preserve_ass"
     private const val MAX_RECORDS = 60
 
     fun getShortcuts(context: Context): MutableList<ShortcutItem> {
@@ -236,8 +307,6 @@ object AppStore {
     fun findShortcut(context: Context, id: String): ShortcutItem? {
         return getShortcuts(context).firstOrNull { it.id == id }
     }
-
-    // ==================== 断点续播与最近观看 ====================
 
     fun videoKeyOf(shortcut: ShortcutItem, filePath: String): String {
         return when (shortcut.type) {
@@ -324,13 +393,37 @@ object AppStore {
             .putString(KEY_TMDB_PROXY, settings.tmdbProxyHost.trim())
             .apply()
     }
+
+    fun getSubtitleSettings(context: Context): SubtitleSettings {
+        val p = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return SubtitleSettings(
+            scalePercent = p.getInt(KEY_SUB_SCALE, 100).coerceIn(60, 200),
+            bottomMarginPercent = p.getInt(KEY_SUB_MARGIN, 8).coerceIn(2, 45),
+            colorIndex = p.getInt(KEY_SUB_COLOR, 0).coerceIn(0, SubtitleSettings.COLOR_VALUES.lastIndex),
+            strokeMode = p.getInt(KEY_SUB_STROKE, 1).coerceIn(0, 2),
+            bgMode = p.getInt(KEY_SUB_BG, 1).coerceIn(0, 2),
+            preserveAssStyle = p.getBoolean(KEY_SUB_ASS, true)
+        )
+    }
+
+    fun saveSubtitleSettings(context: Context, s: SubtitleSettings) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_SUB_SCALE, s.scalePercent)
+            .putInt(KEY_SUB_MARGIN, s.bottomMarginPercent)
+            .putInt(KEY_SUB_COLOR, s.colorIndex)
+            .putInt(KEY_SUB_STROKE, s.strokeMode)
+            .putInt(KEY_SUB_BG, s.bgMode)
+            .putBoolean(KEY_SUB_ASS, s.preserveAssStyle)
+            .apply()
+    }
 }
 
 object MediaFormats {
     val VIDEO_EXTS = setOf(
         "mp4", "mkv", "ts", "m2ts", "avi", "mov", "flv", "webm", "wmv", "mpg", "mpeg", "rmvb", "iso"
     )
-    val SUBTITLE_EXTS = setOf("srt", "ass", "ssa", "vtt", "sub", "sup")
+    val SUBTITLE_EXTS = setOf("srt", "ass", "ssa", "vtt")
 
     fun extOf(name: String): String {
         val dot = name.lastIndexOf('.')
