@@ -39,13 +39,13 @@ data class ParsedAudioTrack(
 
 data class ParsedSubtitleTrack(
     val index: Int,
-    val trackNumber: Int,      // MKV TrackNumber 或 MP4 trak 序号
+    val trackNumber: Int,
     val name: String,
     val language: String,
-    val codec: String,         // "SRT" / "ASS" / "SSA" / "PGS" / "VOBSUB" / "TX3G"
+    val codec: String,
     val codecId: String,
     val codecPrivate: String = "",
-    val compAlgo: Int = -1,    // -1=无压缩, 0=Zlib, 3=HeaderStripping
+    val compAlgo: Int = -1,
     val compSettings: ByteArray = ByteArray(0),
     val isGraphic: Boolean = false
 ) {
@@ -89,7 +89,7 @@ object MediaHeaderParser {
                 "mp4", "m4v", "mov" -> parseMp4(stream)
                 else -> MediaHeaderInfo()
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             MediaHeaderInfo()
         } finally {
             try { stream?.close() } catch (_: Exception) {}
@@ -98,10 +98,7 @@ object MediaHeaderParser {
 
     // ==================== MKV (EBML) 解析 ====================
 
-    private class BufferedReader(
-        private val stream: RandomAccessStream,
-        private val maxScanBytes: Long
-    ) {
+    private class BufferedReader(private val stream: RandomAccessStream) {
         private val buf = ByteArray(64 * 1024)
         private var bufStartPos = 0L
         private var bufLen = 0
@@ -110,14 +107,14 @@ object MediaHeaderParser {
         val totalLength = stream.length()
 
         fun seek(newPos: Long) {
-            pos = newPos
-            if (newPos < bufStartPos || newPos >= bufStartPos + bufLen) {
+            pos = newPos.coerceIn(0L, totalLength)
+            if (pos < bufStartPos || pos >= bufStartPos + bufLen) {
                 bufLen = 0
             }
         }
 
         private fun ensureAvailable(): Boolean {
-            if (pos >= totalLength || pos >= maxScanBytes) return false
+            if (pos >= totalLength) return false
             if (pos >= bufStartPos && pos < bufStartPos + bufLen) return true
             stream.seek(pos)
             bufStartPos = pos
@@ -202,8 +199,7 @@ object MediaHeaderParser {
     }
 
     private fun parseMkv(stream: RandomAccessStream): MediaHeaderInfo {
-        val scanLimit = minOf(stream.length(), 4L * 1024 * 1024)
-        val reader = BufferedReader(stream, scanLimit)
+        val reader = BufferedReader(stream)
 
         val firstId = reader.readEbmlId()
         if (firstId != 0x1A45DFA3L) return MediaHeaderInfo()
@@ -220,46 +216,103 @@ object MediaHeaderParser {
         var gotTracks = false
         var gotInfo = false
 
-        while (reader.pos < scanLimit) {
+        var seekInfoRelPos = -1L
+        var seekTracksRelPos = -1L
+        var segmentDataStart = -1L
+
+        fun collectTrack(vCodec: String, w: Int, h: Int, audio: ParsedAudioTrack?, sub: ParsedSubtitleTrack?) {
+            if (vCodec.isNotBlank() && videoCodec.isBlank()) videoCodec = vCodec
+            if (w > 0 && videoW == 0) videoW = w
+            if (h > 0 && videoH == 0) videoH = h
+            if (audio != null) audioTracks.add(audio)
+            if (sub != null) subtitleTracks.add(sub)
+        }
+
+        var topSafety = 0
+        while (reader.pos < reader.totalLength && topSafety++ < 32) {
+            val topStart = reader.pos
             val id = reader.readEbmlId()
             if (id < 0) break
             val size = reader.readEbmlSize()
             if (size == -2L) break
+            val payloadStart = reader.pos
 
             if (id == 0x18538067L) { // Segment
-                val segEnd = if (size < 0) scanLimit else minOf(scanLimit, reader.pos + size)
-                while (reader.pos < segEnd) {
+                segmentDataStart = payloadStart
+                val segEnd = if (size < 0) reader.totalLength else minOf(reader.totalLength, payloadStart + size)
+                var childSafety = 0
+                while (reader.pos < segEnd && childSafety++ < 128) {
+                    val childStart = reader.pos
                     val childId = reader.readEbmlId()
                     if (childId < 0) break
                     val childSize = reader.readEbmlSize()
                     if (childSize == -2L) break
+                    val childPayloadStart = reader.pos
 
-                    if (childId == 0x1F43B675L) break // Cluster 开始，头部结束
-                    val nextPos = if (childSize < 0) segEnd else reader.pos + childSize
+                    if (childId == 0x1F43B675L) break // 遇到首个 Cluster，头部顺序扫描结束
+                    val nextPos = if (childSize < 0) segEnd else minOf(segEnd, childPayloadStart + childSize)
 
-                    if (childId == 0x1549A966L && childSize > 0) { // Info
-                        timecodeScale = parseMkvInfo(reader, minOf(segEnd, nextPos))
-                        gotInfo = true
-                    } else if (childId == 0x1654AE6BL && childSize > 0) { // Tracks
-                        parseMkvTracks(reader, minOf(segEnd, nextPos)) { vCodec, w, h, audio, sub ->
-                            if (vCodec.isNotBlank() && videoCodec.isBlank()) videoCodec = vCodec
-                            if (w > 0 && videoW == 0) videoW = w
-                            if (h > 0 && videoH == 0) videoH = h
-                            if (audio != null) audioTracks.add(audio)
-                            if (sub != null) subtitleTracks.add(sub)
+                    when (childId) {
+                        0x114D9B74L -> { // SeekHead：记录 Info/Tracks 偏移，兼容轨道放文件末尾的 MKV
+                            if (childSize in 1..(256 * 1024)) {
+                                parseMkvSeekHead(reader, nextPos) { targetId, relPos ->
+                                    if (targetId == 0x1549A966L && seekInfoRelPos < 0) seekInfoRelPos = relPos
+                                    if (targetId == 0x1654AE6BL && seekTracksRelPos < 0) seekTracksRelPos = relPos
+                                }
+                            }
                         }
-                        gotTracks = true
+                        0x1549A966L -> { // Info
+                            if (childSize > 0) {
+                                timecodeScale = parseMkvInfo(reader, nextPos)
+                                gotInfo = true
+                            }
+                        }
+                        0x1654AE6BL -> { // Tracks
+                            if (childSize > 0) {
+                                parseMkvTracks(reader, nextPos, ::collectTrack)
+                                gotTracks = true
+                            }
+                        }
                     }
 
                     if (gotTracks && gotInfo) break
-                    if (nextPos <= reader.pos) break
-                    reader.seek(nextPos)
+                    // 关键修复：与 childStart / childPayloadStart 比较，绝不与已被内部函数推进后的 reader.pos 比较
+                    if (nextPos <= childStart) break
+                    if (reader.pos != nextPos) reader.seek(nextPos)
+                }
+
+                // 若顺序扫描遇到 Cluster 前未找到 Info/Tracks，按 SeekHead 偏移直跳补读
+                if (segmentDataStart >= 0L) {
+                    if (!gotInfo && seekInfoRelPos >= 0L) {
+                        val absPos = segmentDataStart + seekInfoRelPos
+                        if (absPos < reader.totalLength) {
+                            reader.seek(absPos)
+                            if (reader.readEbmlId() == 0x1549A966L) {
+                                val sz = reader.readEbmlSize()
+                                if (sz > 0) {
+                                    timecodeScale = parseMkvInfo(reader, minOf(reader.totalLength, reader.pos + sz))
+                                }
+                            }
+                        }
+                    }
+                    if (!gotTracks && seekTracksRelPos >= 0L) {
+                        val absPos = segmentDataStart + seekTracksRelPos
+                        if (absPos < reader.totalLength) {
+                            reader.seek(absPos)
+                            if (reader.readEbmlId() == 0x1654AE6BL) {
+                                val sz = reader.readEbmlSize()
+                                if (sz > 0) {
+                                    parseMkvTracks(reader, minOf(reader.totalLength, reader.pos + sz), ::collectTrack)
+                                }
+                            }
+                        }
+                    }
                 }
                 break
             } else {
                 if (size < 0) break
-                val nextPos = reader.pos + size
-                if (nextPos <= reader.pos) break
+                val nextPos = payloadStart + size
+                if (nextPos <= topStart) break
                 reader.seek(nextPos)
             }
         }
@@ -267,19 +320,59 @@ object MediaHeaderParser {
         return MediaHeaderInfo(videoCodec, videoW, videoH, timecodeScale, audioTracks, subtitleTracks)
     }
 
-    private fun parseMkvInfo(reader: BufferedReader, endPos: Long): Long {
-        var scale = 1_000_000L
+    private fun parseMkvSeekHead(
+        reader: BufferedReader,
+        endPos: Long,
+        onSeekEntry: (targetId: Long, relPos: Long) -> Unit
+    ) {
         while (reader.pos < endPos) {
+            val sStart = reader.pos
             val id = reader.readEbmlId()
             if (id < 0) break
             val size = reader.readEbmlSize()
             if (size < 0) break
             val next = minOf(endPos, reader.pos + size)
-            if (id == 0x2AD7B1L && size in 1..8) { // TimecodeScale
+            if (id == 0x4DBBL) { // Seek
+                var targetId = -1L
+                var relPos = -1L
+                while (reader.pos < next) {
+                    val fStart = reader.pos
+                    val fId = reader.readEbmlId()
+                    if (fId < 0) break
+                    val fSize = reader.readEbmlSize()
+                    if (fSize < 0) break
+                    val fNext = minOf(next, reader.pos + fSize)
+                    when (fId) {
+                        0x53ABL -> if (fSize in 1..4) targetId = reader.readUInt(fSize.toInt())
+                        0x53ACL -> if (fSize in 1..8) relPos = reader.readUInt(fSize.toInt())
+                    }
+                    if (fNext <= fStart) break
+                    if (reader.pos != fNext) reader.seek(fNext)
+                }
+                if (targetId > 0 && relPos >= 0) {
+                    onSeekEntry(targetId, relPos)
+                }
+            }
+            if (next <= sStart) break
+            if (reader.pos != next) reader.seek(next)
+        }
+    }
+
+    private fun parseMkvInfo(reader: BufferedReader, endPos: Long): Long {
+        var scale = 1_000_000L
+        while (reader.pos < endPos) {
+            val start = reader.pos
+            val id = reader.readEbmlId()
+            if (id < 0) break
+            val size = reader.readEbmlSize()
+            if (size < 0) break
+            val next = minOf(endPos, reader.pos + size)
+            if (id == 0x2AD7B1L && size in 1..8) {
                 val v = reader.readUInt(size.toInt())
                 if (v > 0) scale = v
             }
-            reader.seek(next)
+            if (next <= start) break
+            if (reader.pos != next) reader.seek(next)
         }
         return scale
     }
@@ -298,6 +391,7 @@ object MediaHeaderParser {
         var audioOrdinal = 0
         var subOrdinal = 0
         while (reader.pos < tracksEnd) {
+            val entryStart = reader.pos
             val id = reader.readEbmlId()
             if (id < 0) break
             val size = reader.readEbmlSize()
@@ -317,6 +411,7 @@ object MediaHeaderParser {
                 var compSettings = ByteArray(0)
 
                 while (reader.pos < entryEnd) {
+                    val fStart = reader.pos
                     val fId = reader.readEbmlId()
                     if (fId < 0) break
                     val fSize = reader.readEbmlSize()
@@ -346,18 +441,19 @@ object MediaHeaderParser {
                             val bytes = reader.readBytes(fSize.toInt())
                             if (bytes != null) codecId = String(bytes, StandardCharsets.US_ASCII).trim('\u0000', ' ')
                         }
-                        0x63A2L -> { // CodecPrivate (ASS/SSA 样式表头)
+                        0x63A2L -> {
                             if (fSize in 1..(256 * 1024)) {
                                 codecPrivateBytes = reader.readBytes(fSize.toInt())
                             }
                         }
-                        0x6D80L -> { // ContentEncodings
+                        0x6D80L -> {
                             val enc = parseContentEncodings(reader, fEnd)
                             compAlgo = enc.first
                             compSettings = enc.second
                         }
-                        0xE0L -> { // Video
+                        0xE0L -> {
                             while (reader.pos < fEnd) {
+                                val vStart = reader.pos
                                 val vId = reader.readEbmlId()
                                 if (vId < 0) break
                                 val vSize = reader.readEbmlSize()
@@ -367,11 +463,13 @@ object MediaHeaderParser {
                                     0xB0L -> w = reader.readUInt(vSize.toInt()).toInt()
                                     0xBAL -> h = reader.readUInt(vSize.toInt()).toInt()
                                 }
-                                reader.seek(vEnd)
+                                if (vEnd <= vStart) break
+                                if (reader.pos != vEnd) reader.seek(vEnd)
                             }
                         }
-                        0xE1L -> { // Audio
+                        0xE1L -> {
                             while (reader.pos < fEnd) {
+                                val aStart = reader.pos
                                 val aId = reader.readEbmlId()
                                 if (aId < 0) break
                                 val aSize = reader.readEbmlSize()
@@ -380,11 +478,13 @@ object MediaHeaderParser {
                                 if (aId == 0x9FL) {
                                     channels = reader.readUInt(aSize.toInt()).toInt()
                                 }
-                                reader.seek(aEnd)
+                                if (aEnd <= aStart) break
+                                if (reader.pos != aEnd) reader.seek(aEnd)
                             }
                         }
                     }
-                    reader.seek(fEnd)
+                    if (fEnd <= fStart) break
+                    if (reader.pos != fEnd) reader.seek(fEnd)
                 }
 
                 when (trackType) {
@@ -400,7 +500,7 @@ object MediaHeaderParser {
                         ),
                         null
                     )
-                    17 -> { // Subtitle
+                    17 -> {
                         val (subCodec, isGraphic) = friendlyMkvSubtitleCodec(codecId)
                         val privStr = if (!isGraphic && codecPrivateBytes != null) {
                             SmartCharsetDecoder.decode(codecPrivateBytes)
@@ -423,7 +523,8 @@ object MediaHeaderParser {
                     }
                 }
             }
-            reader.seek(entryEnd)
+            if (entryEnd <= entryStart) break
+            if (reader.pos != entryEnd) reader.seek(entryEnd)
         }
     }
 
@@ -431,21 +532,24 @@ object MediaHeaderParser {
         var algo = -1
         var settings = ByteArray(0)
         while (reader.pos < endPos) {
+            val start = reader.pos
             val id = reader.readEbmlId()
             if (id < 0) break
             val size = reader.readEbmlSize()
             if (size < 0) break
             val next = minOf(endPos, reader.pos + size)
-            if (id == 0x6240L) { // ContentEncoding
+            if (id == 0x6240L) {
                 while (reader.pos < next) {
+                    val eStart = reader.pos
                     val eId = reader.readEbmlId()
                     if (eId < 0) break
                     val eSize = reader.readEbmlSize()
                     if (eSize < 0) break
                     val eNext = minOf(next, reader.pos + eSize)
-                    if (eId == 0x5034L) { // ContentCompression
-                        algo = 0 // MKV 规范默认算法为 0 (zlib)
+                    if (eId == 0x5034L) {
+                        algo = 0
                         while (reader.pos < eNext) {
+                            val cStart = reader.pos
                             val cId = reader.readEbmlId()
                             if (cId < 0) break
                             val cSize = reader.readEbmlSize()
@@ -455,13 +559,16 @@ object MediaHeaderParser {
                                 0x4254L -> algo = reader.readUInt(cSize.toInt()).toInt()
                                 0x4255L -> settings = reader.readBytes(cSize.toInt()) ?: ByteArray(0)
                             }
-                            reader.seek(cNext)
+                            if (cNext <= cStart) break
+                            if (reader.pos != cNext) reader.seek(cNext)
                         }
                     }
-                    reader.seek(eNext)
+                    if (eNext <= eStart) break
+                    if (reader.pos != eNext) reader.seek(eNext)
                 }
             }
-            reader.seek(next)
+            if (next <= start) break
+            if (reader.pos != next) reader.seek(next)
         }
         return algo to settings
     }
@@ -697,6 +804,7 @@ object MediaHeaderParser {
             u.contains("WEBVTT") -> "VTT" to false
             u.contains("PGS") -> "PGS" to true
             u.contains("VOBSUB") -> "VobSub" to true
+            u.contains("DVBSUB") -> "DVBSub" to true
             else -> u.removePrefix("S_") to false
         }
     }
