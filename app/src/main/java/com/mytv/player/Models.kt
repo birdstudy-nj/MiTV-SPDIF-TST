@@ -4,6 +4,7 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.text.Collator
 import java.util.Locale
 import java.util.UUID
 
@@ -162,7 +163,8 @@ data class PlaybackRecord(
     val positionMs: Long,
     val durationMs: Long,
     val updatedAt: Long,
-    val shortcutJson: String
+    val shortcutJson: String,
+    val subtitleDelayMs: Long = 0L // 按影片自动记忆字幕时间同步值
 ) {
     fun progressPercent(): Int {
         if (durationMs <= 0L) return 0
@@ -178,6 +180,7 @@ data class PlaybackRecord(
         put("durationMs", durationMs)
         put("updatedAt", updatedAt)
         put("shortcutJson", shortcutJson)
+        put("subtitleDelayMs", subtitleDelayMs)
     }
 
     companion object {
@@ -190,7 +193,8 @@ data class PlaybackRecord(
                 positionMs = obj.optLong("positionMs", 0L),
                 durationMs = obj.optLong("durationMs", 0L),
                 updatedAt = obj.optLong("updatedAt", 0L),
-                shortcutJson = obj.optString("shortcutJson", "")
+                shortcutJson = obj.optString("shortcutJson", ""),
+                subtitleDelayMs = obj.optLong("subtitleDelayMs", 0L)
             )
         }
     }
@@ -213,9 +217,6 @@ data class CacheStats(
     val alertMessage: String = ""
 )
 
-/**
- * 50MB 硬上限临时缓存管理器（专供提取的字幕缓存与后续缩略图，防止 8GB 老电视爆存储）
- */
 object TempCacheManager {
     private const val MAX_BYTES = 50L * 1024 * 1024
 
@@ -489,33 +490,79 @@ object MediaFormats {
     }
 }
 
+/**
+ * 自然数 + 中文拼音 + 英文 A-Z 混合排序：
+ * - 数字段按真实数值排列（1.xx < 2.xxx < 10.xxx，第2集 < 第10集，兼容全角数字）
+ * - 非数字段按中文拼音与英文 A-Z 排列（不再按乱序的 Unicode 码位）
+ * - 数字开头自动排在字母/中文开头之前
+ */
 object NaturalOrderComparator : Comparator<String> {
+    private val chinaCollator = object : ThreadLocal<Collator>() {
+        override fun initialValue(): Collator {
+            return Collator.getInstance(Locale.CHINA).apply {
+                strength = Collator.SECONDARY
+            }
+        }
+    }
+
+    private fun isAsciiOrFullWidthDigit(ch: Char): Boolean {
+        return ch in '0'..'9' || ch in '０'..'９'
+    }
+
+    private fun normalizeDigits(s: String, start: Int, end: Int): String {
+        val sb = StringBuilder(end - start)
+        for (i in start until end) {
+            val d = Character.digit(s[i], 10)
+            sb.append(if (d in 0..9) ('0' + d) else s[i])
+        }
+        return sb.toString()
+    }
+
     override fun compare(a: String, b: String): Int {
+        val collator = chinaCollator.get()!!
         var ia = 0
         var ib = 0
         val la = a.length
         val lb = b.length
-        while (ia < la && ib < lb) {
-            val ca = a[ia]
-            val cb = b[ib]
-            if (ca.isDigit() && cb.isDigit()) {
-                var endA = ia
-                while (endA < la && a[endA].isDigit()) endA++
-                var endB = ib
-                while (endB < lb && b[endB].isDigit()) endB++
 
-                val numA = a.substring(ia, endA).trimStart('0')
-                val numB = b.substring(ib, endB).trimStart('0')
-                if (numA.length != numB.length) return numA.length - numB.length
-                val cmp = numA.compareTo(numB)
-                if (cmp != 0) return cmp
+        while (ia < la && ib < lb) {
+            val aIsNum = isAsciiOrFullWidthDigit(a[ia])
+            val bIsNum = isAsciiOrFullWidthDigit(b[ib])
+
+            if (aIsNum && bIsNum) {
+                var endA = ia
+                while (endA < la && isAsciiOrFullWidthDigit(a[endA])) endA++
+                var endB = ib
+                while (endB < lb && isAsciiOrFullWidthDigit(b[endB])) endB++
+
+                val rawA = normalizeDigits(a, ia, endA)
+                val rawB = normalizeDigits(b, ib, endB)
+                val trimA = rawA.trimStart('0')
+                val trimB = rawB.trimStart('0')
+
+                if (trimA.length != trimB.length) return trimA.length - trimB.length
+                val numCmp = trimA.compareTo(trimB)
+                if (numCmp != 0) return numCmp
+                if (rawA.length != rawB.length) return rawA.length - rawB.length
+
                 ia = endA
                 ib = endB
+            } else if (aIsNum != bIsNum) {
+                // 数字段优先排在非数字段之前（例如 1.xxx 排在 A.xxx 和 中文 之前）
+                return if (aIsNum) -1 else 1
             } else {
-                val cmp = ca.lowercaseChar().compareTo(cb.lowercaseChar())
+                var endA = ia
+                while (endA < la && !isAsciiOrFullWidthDigit(a[endA])) endA++
+                var endB = ib
+                while (endB < lb && !isAsciiOrFullWidthDigit(b[endB])) endB++
+
+                val chunkA = a.substring(ia, endA)
+                val chunkB = b.substring(ib, endB)
+                val cmp = collator.compare(chunkA, chunkB)
                 if (cmp != 0) return cmp
-                ia++
-                ib++
+
+                ia = endA
+                ib = endB
             }
         }
         return (la - ia) - (lb - ib)
