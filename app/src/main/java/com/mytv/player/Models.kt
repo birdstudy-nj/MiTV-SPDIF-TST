@@ -8,10 +8,17 @@ import java.text.Collator
 import java.util.Locale
 import java.util.UUID
 
-enum class SourceType {
-    LOCAL,
-    SMB
-    // V4 预留: FTP, WEBDAV
+enum class SourceType(val displayName: String) {
+    LOCAL("本地 / U盘"),
+    SMB("SMB"),
+    FTP("FTP"),
+    WEBDAV("WebDAV");
+
+    companion object {
+        fun fromName(name: String?): SourceType {
+            return values().firstOrNull { it.name.equals(name, ignoreCase = true) } ?: LOCAL
+        }
+    }
 }
 
 enum class SmbDialect(val label: String) {
@@ -70,7 +77,7 @@ data class ShortcutItem(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val type: SourceType,
-    val host: String = "",
+    val host: String = "", // SMB/FTP 为主机IP；WebDAV 为完整服务地址如 http://192.168.1.9:5244/dav
     val port: Int = 445,
     val share: String = "",
     val username: String = "",
@@ -102,17 +109,33 @@ data class ShortcutItem(
                 val subPart = if (path.isNotBlank()) "/${path.trim('/')}" else ""
                 "//$host$portPart$sharePart$subPart"
             }
+            SourceType.FTP -> {
+                val portPart = if (port != 21 && port > 0) ":$port" else ""
+                val subPart = if (path.isNotBlank()) "/${path.trim('/')}" else ""
+                "ftp://$host$portPart$subPart"
+            }
+            SourceType.WEBDAV -> {
+                val base = host.trimEnd('/')
+                val subPart = path.trim('/')
+                if (subPart.isBlank()) base else "$base/$subPart"
+            }
         }
     }
 
     companion object {
         fun fromJson(obj: JSONObject): ShortcutItem {
+            val type = SourceType.fromName(obj.optString("type", SourceType.LOCAL.name))
+            val defaultPort = when (type) {
+                SourceType.FTP -> 21
+                SourceType.SMB -> 445
+                else -> 0
+            }
             return ShortcutItem(
                 id = obj.optString("id", UUID.randomUUID().toString()),
                 name = obj.optString("name", "未命名目录"),
-                type = if (obj.optString("type") == SourceType.SMB.name) SourceType.SMB else SourceType.LOCAL,
+                type = type,
                 host = obj.optString("host", ""),
-                port = obj.optInt("port", 445),
+                port = obj.optInt("port", defaultPort),
                 share = obj.optString("share", ""),
                 username = obj.optString("username", ""),
                 password = obj.optString("password", ""),
@@ -164,7 +187,7 @@ data class PlaybackRecord(
     val durationMs: Long,
     val updatedAt: Long,
     val shortcutJson: String,
-    val subtitleDelayMs: Long = 0L // 按影片自动记忆字幕时间同步值
+    val subtitleDelayMs: Long = 0L
 ) {
     fun progressPercent(): Int {
         if (durationMs <= 0L) return 0
@@ -217,6 +240,9 @@ data class CacheStats(
     val alertMessage: String = ""
 )
 
+/**
+ * 50MB 硬上限临时缓存管理器（字幕缓存 + TMDB 影片元数据/海报缩略图，防止 8GB 老电视爆存储）
+ */
 object TempCacheManager {
     private const val MAX_BYTES = 50L * 1024 * 1024
 
@@ -226,9 +252,9 @@ object TempCacheManager {
         return dir
     }
 
-    fun fileFor(context: Context, key: String, ext: String): File {
+    fun fileFor(context: Context, key: String, ext: String, prefix: String = "sub"): File {
         val safeHash = key.hashCode().toUInt().toString(16)
-        return File(cacheDir(context), "sub_${safeHash}.$ext")
+        return File(cacheDir(context), "${prefix}_${safeHash}.$ext")
     }
 
     fun touch(file: File) {
@@ -318,6 +344,8 @@ object AppStore {
                 val fullRel = listOf(sharePart, relPart).filter { it.isNotBlank() }.joinToString("/")
                 "smb:${shortcut.host}:${shortcut.port}/$fullRel"
             }
+            SourceType.FTP -> "ftp:${shortcut.host}:${shortcut.port}/${filePath.trim('/')}"
+            SourceType.WEBDAV -> "webdav:${shortcut.host.trimEnd('/')}/${filePath.trim('/')}"
         }
     }
 
@@ -384,6 +412,11 @@ object AppStore {
             tmdbApiKey = prefs.getString(KEY_TMDB_KEY, "") ?: "",
             tmdbProxyHost = prefs.getString(KEY_TMDB_PROXY, "") ?: ""
         )
+    }
+
+    fun effectiveTmdbApiKey(context: Context): String {
+        val userKey = getSettings(context).tmdbApiKey.trim()
+        return if (userKey.isNotBlank()) userKey else BuildConfig.DEFAULT_TMDB_API_KEY
     }
 
     fun saveSettings(context: Context, settings: AppSettings) {
@@ -490,12 +523,6 @@ object MediaFormats {
     }
 }
 
-/**
- * 自然数 + 中文拼音 + 英文 A-Z 混合排序：
- * - 数字段按真实数值排列（1.xx < 2.xxx < 10.xxx，第2集 < 第10集，兼容全角数字）
- * - 非数字段按中文拼音与英文 A-Z 排列（不再按乱序的 Unicode 码位）
- * - 数字开头自动排在字母/中文开头之前
- */
 object NaturalOrderComparator : Comparator<String> {
     private val chinaCollator = object : ThreadLocal<Collator>() {
         override fun initialValue(): Collator {
@@ -548,7 +575,6 @@ object NaturalOrderComparator : Comparator<String> {
                 ia = endA
                 ib = endB
             } else if (aIsNum != bIsNum) {
-                // 数字段优先排在非数字段之前（例如 1.xxx 排在 A.xxx 和 中文 之前）
                 return if (aIsNum) -1 else 1
             } else {
                 var endA = ia
