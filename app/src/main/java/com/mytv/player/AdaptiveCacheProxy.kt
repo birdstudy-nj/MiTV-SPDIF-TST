@@ -212,7 +212,7 @@ object AdaptiveCacheProxy {
 
     private fun writeSimpleResponse(output: OutputStream, status: String, body: String) {
         val bytes = body.toByteArray(Charsets.UTF_8)
-        val header = "HTTP/1.1 $status\r\nContent-Length:${bytes.size}\r\nConnection: close\r\n\r\n"
+        val header = "HTTP/1.1 $status\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
         output.write(header.toByteArray(Charsets.US_ASCII))
         output.write(bytes)
         output.flush()
