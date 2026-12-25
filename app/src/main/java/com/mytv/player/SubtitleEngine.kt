@@ -510,24 +510,17 @@ object LocalSubtitleExtractor {
 
         val cacheKey = "${file.absolutePath}_${file.length()}_${file.lastModified()}_t${targetTrack.trackNumber}"
         val isAss = targetTrack.codec == "ASS" || targetTrack.codec == "SSA"
-        val cacheFile = TempCacheManager.fileFor(context, cacheKey, if (isAss) "ass" else "srt")
+        val cacheFile = TempCacheManager.fileFor(context, cacheKey, "srt")
 
-        // 命中临时缓存秒开
-        if (cacheFile.exists() && cacheFile.length() > 16) {
+        // 仅 SRT/纯文本字幕走磁盘缓存（ASS 每次直接跳读 1~2 秒提取，既不会读空，也能完整保留中文大/英文小和颜色样式）
+        if (!isAss && cacheFile.exists() && cacheFile.length() > 16) {
             TempCacheManager.touch(cacheFile)
             val txt = SmartCharsetDecoder.decode(cacheFile.readBytes())
-            return if (isAss) AssParser.parseFullFile(txt) else SrtParser.parse(txt)
+            return SrtParser.parse(txt)
         }
 
         val styleSheet = if (isAss) AssParser.parseHeader(targetTrack.codecPrivate) else null
         val cues = mutableListOf<SubtitleCue>()
-        val rawDump = StringBuilder()
-        if (isAss && targetTrack.codecPrivate.isNotBlank()) {
-            rawDump.append(targetTrack.codecPrivate.trim()).append("\n")
-            if (!targetTrack.codecPrivate.contains("[Events]", true)) {
-                rawDump.append("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
-            }
-        }
 
         val source = LocalMediaSource()
         var stream: RandomAccessStream? = null
@@ -563,8 +556,8 @@ object LocalSubtitleExtractor {
         }
 
         val sorted = cues.sortedBy { it.startMs }
-        // 写入 50MB 限额缓存，供下次秒开
-        if (sorted.isNotEmpty() && !isCancelled()) {
+        // 仅将 SRT/纯文本字幕写入 50MB 限额缓存
+        if (!isAss && sorted.isNotEmpty() && !isCancelled()) {
             try {
                 writeCuesToCacheFile(cacheFile, sorted)
                 TempCacheManager.enforceLimit(context)
