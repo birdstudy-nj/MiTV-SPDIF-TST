@@ -14,6 +14,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.BaseAdapter
 import android.widget.GridView
@@ -35,6 +36,7 @@ class MainActivity : Activity() {
     private lateinit var emptyHint: TextView
 
     private val shortcuts = mutableListOf<ShortcutItem>()
+    private var lastSelectedGridPos: Int = -1
     private var webServer: WebConfigServer? = null
     private var qrDialog: AlertDialog? = null
 
@@ -111,14 +113,14 @@ class MainActivity : Activity() {
         addTopBtn("设置") { showSettingsDialog() }
         root.addView(topBar)
 
-        // 最近观看窄栏（有历史记录时自动显示）
+        // 最近观看窄栏
         recentSection = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 14))
             visibility = View.GONE
         }
         recentSection.addView(TextView(this).apply {
-            text = "最近观看（点击直接续播，长按清除）"
+            text = "最近观看（确定直接续播，菜单键/长按可清除）"
             textSize = 15f
             setTextColor(UiKit.TEXT_SECONDARY)
             setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 8))
@@ -159,13 +161,21 @@ class MainActivity : Activity() {
             isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             setOnItemClickListener { _, _, position, _ ->
+                lastSelectedGridPos = position
                 val item = shortcuts.getOrNull(position) ?: return@setOnItemClickListener
                 openShortcut(item)
             }
             setOnItemLongClickListener { _, _, position, _ ->
+                lastSelectedGridPos = position
                 val item = shortcuts.getOrNull(position) ?: return@setOnItemLongClickListener true
                 showShortcutMenu(item)
                 true
+            }
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    lastSelectedGridPos = position
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
             }
         }
         root.addView(gridView)
@@ -178,6 +188,34 @@ class MainActivity : Activity() {
         })
 
         setContentView(root)
+    }
+
+    /**
+     * 在 dispatchKeyEvent 层可靠拦截电视遥控器【菜单键】，避免被 GridView 或电视 ROM 吞掉
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+            (event.keyCode == KeyEvent.KEYCODE_MENU || event.keyCode == KeyEvent.KEYCODE_INFO)
+        ) {
+            val focused = currentFocus
+            // 1. 焦点在「最近观看」某张卡片上
+            if (focused?.tag is PlaybackRecord) {
+                showRecentMenu(focused.tag as PlaybackRecord)
+                return true
+            }
+            // 2. 焦点在「我的快捷文件夹」网格内
+            if (gridView.isFocused || gridView.hasFocus()) {
+                val pos = gridView.selectedItemPosition.takeIf { it in shortcuts.indices }
+                    ?: lastSelectedGridPos.takeIf { it in shortcuts.indices }
+                    ?: -1
+                val item = shortcuts.getOrNull(pos)
+                if (item != null) {
+                    showShortcutMenu(item)
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun refreshRecent() {
@@ -194,6 +232,7 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 isFocusable = true
                 isClickable = true
+                tag = rec
                 background = UiKit.focusableCardBg(this@MainActivity, 8)
                 setPadding(
                     UiKit.dp(this@MainActivity, 12),
@@ -280,18 +319,6 @@ class MainActivity : Activity() {
             .show()
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_MENU && gridView.hasFocus()) {
-            val pos = gridView.selectedItemPosition
-            val item = shortcuts.getOrNull(pos)
-            if (item != null) {
-                showShortcutMenu(item)
-                return true
-            }
-        }
-        return super.onKeyDown(keyCode, event)
-    }
-
     private fun requestStoragePermissions() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         val perms = mutableListOf<String>()
@@ -312,6 +339,12 @@ class MainActivity : Activity() {
     private fun refreshGrid() {
         shortcuts.clear()
         shortcuts.addAll(AppStore.getShortcuts(this))
+        if (shortcuts.isEmpty()) {
+            lastSelectedGridPos = -1
+        } else if (lastSelectedGridPos !in shortcuts.indices) {
+            lastSelectedGridPos = 0
+        }
+
         emptyHint.visibility = if (shortcuts.isEmpty()) View.VISIBLE else View.GONE
         gridView.visibility = if (shortcuts.isEmpty()) View.GONE else View.VISIBLE
 
@@ -469,9 +502,6 @@ class MainActivity : Activity() {
             .show()
     }
 
-    /**
-     * 精简 SMB 连接弹窗：隐藏共享名、子目录与协议选择；点「连接测试」成功后直接进入目录浏览
-     */
     private fun showAddSmbDialog(editing: ShortcutItem? = null) {
         val scroll = ScrollView(this)
         val container = LinearLayout(this).apply {
@@ -564,7 +594,6 @@ class MainActivity : Activity() {
                             dialog.dismiss()
                             openShortcut(ready)
                         } else {
-                            // 新连接：不强制写入首页，直接跳转浏览目录
                             dialog.dismiss()
                             openTemporarySmb(ready)
                         }
@@ -607,6 +636,9 @@ class MainActivity : Activity() {
 
         var currentDir: File? = null
         val displayItems = mutableListOf<Pair<String, File?>>()
+        val folderIcon = UiKit.createFolderIcon(this, 20)
+        val backIcon = UiKit.createBackIcon(this, 20)
+        val iconPx = UiKit.dp(this, 20)
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -668,24 +700,38 @@ class MainActivity : Activity() {
                 }
             } else {
                 pathLabel.text = "当前位置：${dir.absolutePath}"
-                displayItems.add(".. 返回上一级" to null)
+                displayItems.add("返回上一级" to null)
                 val subs = dir.listFiles()
                     ?.filter { it.isDirectory && !it.name.startsWith(".") && it.canRead() }
                     ?.sortedWith(compareBy(NaturalOrderComparator) { it.name })
                     .orEmpty()
                 subs.forEach { sub ->
-                    displayItems.add("📁  ${sub.name}" to sub)
+                    displayItems.add(sub.name to sub)
                 }
             }
             listView.adapter = object : ArrayAdapter<Pair<String, File?>>(this, 0, displayItems) {
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                    val tv = (convertView as? TextView) ?: TextView(context).apply {
-                        textSize = 16f
-                        setTextColor(UiKit.TEXT_PRIMARY)
+                    val item = getItem(position)!!
+                    val row = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
                         setPadding(UiKit.dp(context, 12), UiKit.dp(context, 10), UiKit.dp(context, 12), UiKit.dp(context, 10))
                     }
-                    tv.text = getItem(position)!!.first
-                    return tv
+                    row.addView(ImageView(context).apply {
+                        setImageDrawable(if (item.second == null) backIcon else folderIcon)
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply {
+                            rightMargin = UiKit.dp(context, 10)
+                        }
+                    })
+                    row.addView(TextView(context).apply {
+                        text = item.first
+                        textSize = 16f
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setTextColor(UiKit.TEXT_PRIMARY)
+                    })
+                    return row
                 }
             }
         }
