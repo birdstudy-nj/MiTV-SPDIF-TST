@@ -549,7 +549,7 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
     }
 }
 
-// ==================== FTP 驱动（UTF-8/GB18030 自动探测 + 逐级 CWD + 大文件宽容解析 + NLST 合并） ====================
+// ==================== FTP 驱动（UTF-8/GB18030 自动探测 + 32位溢出大小还原 + NLST 合并） ====================
 
 class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
 
@@ -598,6 +598,8 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
             val parsed = delegate.parseFTPEntry(listEntry) ?: parseFallbackListLine(listEntry)
             if (parsed == null) {
                 recorder.recordFailed(listEntry)
+            } else if (parsed.size < 0L) {
+                parsed.size = normalizeFtpSize(parsed.size)
             }
             return parsed
         }
@@ -691,12 +693,43 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
         return true
     }
 
+    private fun querySizeByCommand(ftp: FTPClient, target: String): Pair<Long, String> {
+        return try {
+            val code = ftp.sendCommand("SIZE", target)
+            val reply = ftp.replyString?.trim() ?: "code=$code"
+            if (FTPReply.isPositiveCompletion(code)) {
+                val afterCode = if (reply.length > 3) reply.substring(3).trim() else reply
+                val numStr = SIZE_NUMBER_REGEX.find(afterCode)?.groupValues?.get(1)?.replace(",", "")
+                val len = normalizeFtpSize(numStr?.toLongOrNull())
+                len to reply
+            } else {
+                0L to reply
+            }
+        } catch (e: Exception) {
+            0L to (e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    private fun querySizeByStat(ftp: FTPClient, target: String): Long {
+        return try {
+            val code = ftp.sendCommand("STAT", target)
+            if (!FTPReply.isPositiveCompletion(code)) return 0L
+            val lines = ftp.replyStrings ?: return 0L
+            for (line in lines) {
+                val parsed = parseFallbackListLine(line)
+                if (parsed != null && parsed.size > 0L) return parsed.size
+            }
+            0L
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
     private fun listInCurrentDir(ftp: FTPClient, recorder: RawLineRecorder): Array<FTPFile> {
         val pwd = try { ftp.printWorkingDirectory() ?: "?" } catch (_: Exception) { "?" }
         val result = mutableListOf<FTPFile>()
         var modeTag = "LIST"
 
-        // 1. 仅在服务端声明支持 MLSD 且确实返回了视频或文件夹时直接采用
         val hasMlsd = try { ftp.hasFeature("MLSD") } catch (_: Exception) { false }
         if (hasMlsd) {
             val mlsd = try {
@@ -717,7 +750,6 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
             }
         }
 
-        // 2. 标准 LIST（挂载 TolerantFtpEntryParser 兼容超大文件与各种服务器日期格式）
         if (result.isEmpty()) {
             val listResult = try {
                 ftp.listFiles()?.filter { f ->
@@ -731,7 +763,6 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
             modeTag = "LIST"
         }
 
-        // 3. 若存在未解析的行，或目录中一个视频/文件夹都没扫出，追加 NLST 合并补全漏掉的文件名
         val hasVideoOrDir = result.any { f ->
             val n = f.name?.trimEnd('/') ?: ""
             f.isDirectory || isVideoLike(n)
@@ -749,10 +780,11 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                     if (existing.add(leaf)) {
                         val ext = MediaFormats.extOf(leaf)
                         val isKnownFile = isVideoLike(leaf) || MediaFormats.isSubtitle(leaf) || ext in NON_DIR_EXTS
+                        val probedSize = if (isVideoLike(leaf)) querySizeByCommand(ftp, leaf).first else 0L
                         result.add(FTPFile().apply {
                             name = leaf
                             type = if (isKnownFile) FTPFile.FILE_TYPE else FTPFile.DIRECTORY_TYPE
-                            size = 0L
+                            size = probedSize
                         })
                         nlstAdded++
                     }
@@ -862,15 +894,19 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
         return if (hasNonAscii(path)) listOf("UTF-8", gb) else listOf("UTF-8")
     }
 
-    private fun openFileStream(ftp: FTPClient, path: String, restartOffset: Long = 0L): InputStream? {
+    private fun openFileStream(ftp: FTPClient, path: String, restartOffset: Long = 0L): Pair<InputStream?, String> {
         val (parent, leaf) = splitParentAndLeaf(path)
+        var firstReply = ""
         if (leaf.isNotEmpty() && changeDirectorySafely(ftp, parent)) {
             if (restartOffset > 0L) ftp.restartOffset = restartOffset
-            ftp.retrieveFileStream(leaf)?.let { return it }
+            val s = ftp.retrieveFileStream(leaf)
+            if (s != null) return s to ""
+            firstReply = ftp.replyString?.trim() ?: ""
         }
         val rp = remotePath(path)
         if (restartOffset > 0L) ftp.restartOffset = restartOffset
-        return ftp.retrieveFileStream(rp)
+        val s2 = ftp.retrieveFileStream(rp)
+        return s2 to firstReply.ifBlank { ftp.replyString?.trim() ?: "未知错误" }
     }
 
     override fun listDirectory(path: String): List<MediaEntry> {
@@ -893,7 +929,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                 isVideoLike(name) -> {
                     val base = MediaFormats.baseNameOf(name).lowercase(Locale.ROOT)
                     val hasSub = subBases.any { it == base || it.startsWith("$base.") }
-                    out.add(MediaEntry(name, rel, false, f.size.coerceAtLeast(0L), mtime, hasSub))
+                    out.add(MediaEntry(name, rel, false, normalizeFtpSize(f.size), mtime, hasSub))
                 }
                 f.isSymbolicLink && MediaFormats.extOf(name).isEmpty() -> {
                     out.add(MediaEntry(name, rel, true, 0L, mtime))
@@ -910,7 +946,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
             files.filter { it != null && !it.isDirectory && !it.name.startsWith(".") && MediaFormats.isSubtitle(it.name) }
                 .map { f ->
                     val rel = if (baseRel.isEmpty()) f.name else "$baseRel/${f.name}"
-                    MediaEntry(f.name, rel, false, f.size.coerceAtLeast(0L), f.timestamp?.timeInMillis ?: 0L)
+                    MediaEntry(f.name, rel, false, normalizeFtpSize(f.size), f.timestamp?.timeInMillis ?: 0L)
                 }
                 .sortedWith(compareBy(NaturalOrderComparator) { it.name })
         } catch (_: Exception) {
@@ -921,37 +957,60 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
     override fun getFileLength(path: String): Long {
         val rp = remotePath(path)
         val (parent, leaf) = splitParentAndLeaf(path)
+        val diagNotes = mutableListOf<String>()
+
         for (enc in encodingTryOrder(path)) {
             val rec = RawLineRecorder()
             val ftp = openClient(enc, rec)
             try {
                 if (leaf.isNotEmpty() && changeDirectorySafely(ftp, parent)) {
-                    val szLeaf = try { ftp.getSize(leaf)?.trim()?.toLongOrNull() } catch (_: Exception) { null }
-                    if (szLeaf != null && szLeaf > 0L) {
+                    val (szLeaf, replyLeaf) = querySizeByCommand(ftp, leaf)
+                    if (szLeaf > 0L) {
                         if (hasNonAscii(path)) encodingCache[serverKey()] = enc
+                        lastSizeDiag = "SIZE=$szLeaf"
                         return szLeaf
                     }
-                    val mlstLeaf = try { ftp.mlistFile(leaf)?.size } catch (_: Exception) { null }
-                    if (mlstLeaf != null && mlstLeaf > 0L) {
+                    diagNotes.add("SIZE:$replyLeaf")
+
+                    val mlstLeaf = try { normalizeFtpSize(ftp.mlistFile(leaf)?.size) } catch (_: Exception) { 0L }
+                    if (mlstLeaf > 0L) {
                         if (hasNonAscii(path)) encodingCache[serverKey()] = enc
+                        lastSizeDiag = "MLST=$mlstLeaf"
                         return mlstLeaf
                     }
-                    val found = listInCurrentDir(ftp, rec).firstOrNull { it.name?.trimEnd('/') == leaf }
-                    if (found != null && found.size > 0L) {
+
+                    val statLeaf = querySizeByStat(ftp, leaf)
+                    if (statLeaf > 0L) {
                         if (hasNonAscii(path)) encodingCache[serverKey()] = enc
-                        return found.size
+                        lastSizeDiag = "STAT=$statLeaf"
+                        return statLeaf
                     }
+
+                    val found = listInCurrentDir(ftp, rec).firstOrNull { it.name?.trimEnd('/') == leaf }
+                    val foundSz = normalizeFtpSize(found?.size)
+                    if (foundSz > 0L) {
+                        if (hasNonAscii(path)) encodingCache[serverKey()] = enc
+                        lastSizeDiag = "LIST=$foundSz"
+                        return foundSz
+                    }
+                } else {
+                    diagNotes.add("CWD失败:${ftp.replyString?.trim() ?: ""}")
                 }
-                val sz = try { ftp.getSize(rp)?.trim()?.toLongOrNull() } catch (_: Exception) { null }
-                if (sz != null && sz > 0L) {
+
+                val (szFull, replyFull) = querySizeByCommand(ftp, rp)
+                if (szFull > 0L) {
                     if (hasNonAscii(path)) encodingCache[serverKey()] = enc
-                    return sz
+                    lastSizeDiag = "SIZE=$szFull"
+                    return szFull
                 }
-            } catch (_: Exception) {
+                if (diagNotes.isEmpty()) diagNotes.add("SIZE:$replyFull")
+            } catch (e: Exception) {
+                diagNotes.add(e.message ?: e.javaClass.simpleName)
             } finally {
                 closeQuietly(ftp)
             }
         }
+        lastSizeDiag = diagNotes.firstOrNull() ?: "无响应"
         return 0L
     }
 
@@ -975,7 +1034,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                 var lastErr = "无法打开文件流"
                 for (enc in encodingTryOrder(path)) {
                     val ftp = openClient(enc)
-                    val s = openFileStream(ftp, path, cursor)
+                    val (s, err) = openFileStream(ftp, path, cursor)
                     if (s != null) {
                         if (hasNonAscii(path)) encodingCache[serverKey()] = enc
                         client = ftp
@@ -983,7 +1042,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                         streamPos = cursor
                         return
                     }
-                    lastErr = ftp.replyString?.trim() ?: lastErr
+                    if (err.isNotBlank()) lastErr = err
                     closeQuietly(ftp)
                 }
                 throw IOException("FTP 打开视频流失败：$lastErr")
@@ -1016,7 +1075,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
         for (enc in encodingTryOrder(path)) {
             val ftp = openClient(enc)
             try {
-                val s = openFileStream(ftp, path, 0L)
+                val (s, err) = openFileStream(ftp, path, 0L)
                 if (s != null) {
                     if (hasNonAscii(path)) encodingCache[serverKey()] = enc
                     val baos = ByteArrayOutputStream()
@@ -1032,7 +1091,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                     }
                     return baos.toByteArray()
                 }
-                lastErr = ftp.replyString?.trim() ?: lastErr
+                if (err.isNotBlank()) lastErr = err
             } finally {
                 closeQuietly(ftp)
             }
@@ -1044,6 +1103,9 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
         @Volatile
         var lastDiag: String = ""
 
+        @Volatile
+        var lastSizeDiag: String = ""
+
         private val encodingCache = ConcurrentHashMap<String, String>()
         private val EXTRA_VIDEO_EXTS = setOf("m4v", "vob", "tp", "trp", "asf", "f4v", "3gp", "ogm", "divx")
         private val NON_DIR_EXTS = setOf(
@@ -1051,6 +1113,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
             "pdf", "ini", "db", "xml", "json", "exe", "dll", "idx", "sup", "sub", "torrent", "sfv", "md5"
         )
 
+        private val SIZE_NUMBER_REGEX = Regex("""(-?\d[\d,]*)""")
         private val WIN_LIST_REGEX = Regex(
             """^\d{2,4}[-/]\d{1,2}[-/]\d{2,4}\s+(?:[上下]午\s*)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[APap][Mm])?\s*(?:(<DIR>)|(-?[\d,]+))\s+(.+)$"""
         )
@@ -1058,6 +1121,16 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
             """\s+(?:(?:[A-Za-z]{3,4}\s+\d{1,2})|(?:\d{1,2}\s+[A-Za-z]{3,4})|(?:\d{1,2}月\s*\d{1,2}日?))\s+(?:\d{4}|\d{1,2}:\d{2}(?::\d{2})?)\s+(.+)$|\s+\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?\s+(.+)$"""
         )
         private val TRAILING_SIZE_REGEX = Regex("""(-?\d[\d,]*)$""")
+
+        private fun normalizeFtpSize(raw: Long?): Long {
+            if (raw == null || raw == 0L || raw == -1L) return 0L
+            if (raw > 0L) return raw
+            // 32 位 FTP 服务器在 2GB~4GB 文件上常出现 signed int 溢出为负数，还原为无符号 32 位正数
+            if (raw >= Int.MIN_VALUE.toLong()) {
+                return raw and 0xFFFFFFFFL
+            }
+            return 0L
+        }
 
         private fun isVideoLike(name: String): Boolean {
             return MediaFormats.isVideo(name) || MediaFormats.extOf(name) in EXTRA_VIDEO_EXTS
@@ -1068,7 +1141,6 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
             val trimmed = line.trim()
             if (trimmed.isEmpty() || trimmed.startsWith("total ", ignoreCase = true)) return null
 
-            // 1. Windows / IIS / Serv-U DIR 行（支持 32 位负号大小、大小与 AM/PM 紧贴无空格、中文上午/下午）
             val winMatch = WIN_LIST_REGEX.find(trimmed)
             if (winMatch != null) {
                 val dirTag = winMatch.groupValues[1]
@@ -1078,12 +1150,11 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                 return FTPFile().apply {
                     this.name = name
                     this.type = if (dirTag.isNotEmpty()) FTPFile.DIRECTORY_TYPE else FTPFile.FILE_TYPE
-                    this.size = sizeStr.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                    this.size = normalizeFtpSize(sizeStr.toLongOrNull())
                     this.rawListing = line
                 }
             }
 
-            // 2. Unix ls -l 行（支持超大文件与组名粘连、负号溢出大小、带秒时间、中文月份与 ISO 日期）
             val first = trimmed[0]
             if (first == 'd' || first == '-' || first == 'l') {
                 val isDir = first == 'd'
@@ -1105,7 +1176,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                             isLink && !isVideoLike(name) && !MediaFormats.isSubtitle(name) -> FTPFile.DIRECTORY_TYPE
                             else -> FTPFile.FILE_TYPE
                         }
-                        this.size = sizeStr?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                        this.size = normalizeFtpSize(sizeStr?.toLongOrNull())
                         this.rawListing = line
                     }
                 }
